@@ -1,0 +1,17 @@
+# Python
+.venv/
+**/VENV_CAM/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Credentials / local config
+embedded/cam/Config.h
+server/.env
+
+# Claude Code local settings
+.claude/
+
+# Misc
+text.txt
+*.log
