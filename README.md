@@ -1,249 +1,158 @@
-# DIY Security Camera with ESP32-CAM
+# UAV Camera Mine Drone
 
-* MCU with Camera and Wifi (ESP32-CAM)
-* rotatable in two axis with two servo motors (SG90)
-* camera can be viewed and motors can be controlled via the internet
-* compiled with Arduino framework
-
+A real-time monitoring dashboard for a UAV-based mine inspection system. Two ESP32-CAM boards stream live MJPEG video; a Flask web server provides the dashboard with sensor data, camera discovery, and manual controls.
 
 ## Project Overview
 
-![Image](./docs/overview.jpg)
+![Overview](./docs/overview.jpg)
 
-TODO: here gif of camera in action
+**System components:**
 
-## Reqirements
+| Component | Role |
+|---|---|
+| 2× ESP32-CAM (AI-Thinker) | MJPEG video stream over Wi-Fi |
+| ESP32-S3 controller | UWB distance, ultrasonic sensors, servo, LEDs, buzzer |
+| Flask server (Windows / Linux) | Dashboard, API, camera management |
+| PM2 | Process manager — keeps the server running |
 
-* ESP32-CAM (Ai-Thinker)
-* 2x SG90
-* Power supply 5V/2A
-* Arduino IDE
-* Python 3
-* Modem that can port forwarding
-* Static IP
-* Linux VPS to deploy the backend
+![Sequence](./docs/seq.jpg)
 
-## Installation Guide
+## Dashboard Features
 
-Due to the number of features that the project has It would be great idea to install components step by step and to see everything works correctly. 
+- Live dual-camera MJPEG streams (direct browser → camera, no proxy bottleneck)
+- Auto-reconnect with retry counter — cameras recover automatically after a drop
+- Network scanner — scans the local /24 subnet for devices on port 80, shows MAC addresses, one-click camera assignment
+- UWB distance chart with trend (CLOSER / STABLE / FARTHER)
+- Ultrasonic sensor readings (drone downward + target upward)
+- Hardware status panel (ESP32, UWB, sensors, servo, LEDs, Wi-Fi RSSI)
+- Manual demo controls — servo enable, demo release, emergency stop
+- Event log with type filter
+- HTTP Basic Auth on all routes
+- Simulation mode — runs without any hardware connected
 
-* Setup the circuit (power the ESP32, wire SG-90s, ...)
-* Create the Config.h.
-* Compile the embedded code with Arduino IDE and upload to the ESP32. 
-* Access the ESP32 from a device in the same LAN, e.g. your Windows PC. See the camera, rotate the servo motors.
-* Install the backend server into your local machine, e.g. your Windows PC. During installation, use the local IP of the ESP in .env file.
-* Run the local backend server (Flask's Web Server) to reach ESP32. You should be able to access a web page that is designed to see and rotate the camera.
+## Hardware Requirements
 
-After these steps, if you want, you can deploy the project into a VPS server and control the camera via internet.
+- 2× ESP32-CAM (AI-Thinker)
+- ESP32-S3 controller board (sensors + servo)
+- HC-SR04 ultrasonic sensors ×2
+- UWB modules (DWM1000 or similar) ×2
+- SG90 servo
+- Router with DHCP reservation support (recommended — lock camera IPs by MAC)
 
-* buy/request static IP from your ISP. 
-* buy a Linux VPS. (Ubuntu recommended)
-* configure your modem to forward incoming requests from VPS's IP address to local IP address of your ESP32.
-* Install the backend server into your Linux VPS. During installation, use the static IP of your modem in .env file.
-* Run the backend server (Flask's Web Server) to reach ESP32. You should be able to access a web page that is designed to see and rotate the camera. (don't think it was done, you need to deploy it with gunicorn and nginx. because Flask's server is not good enough to run standalone.)
-* Install gunicorn and nginx. Configure and run them to see the same result.
+## Quick Start
 
-## Embedded Part
+### 1. Flash the camera firmware
 
-## Installation
+Open `embedded/cam/cam.ino` in Arduino IDE.
 
-The project includes the library [ESP32Servo](https://github.com/jkb-git/ESP32Servo) that uses Arduino's Servo lib. Install it with Ardiuno IDE.
+Copy `embedded/cam/Config_Template.h` → `embedded/cam/Config.h` and set your Wi-Fi credentials:
 
-Create Config.h file with desired configurations by looking Config_Template.h file.
-You have option to choose static or dynamic local IP. Use a static local IP if there is no restriction in your LAN.
-
-## Features
-
-Following HTTP Requests (GET) are defined:
-
-- http://&#60;LOCAL_IP&#62;:&#60;SERVER_STREAM_PORT&#62;/mjpeg
-- http://&#60;LOCAL_IP&#62;:&#60;SERVER_SERVO_PORT&#62;/control_servo?tr=integer,el=integer
-
-Example HTTP Requests:
-
-- http://192.168.1.100:80/mjpeg
-Start mjpeg stream with mime type = multipart/x-mixed-replace
-- http://192.168.1.100:81/control_servo?tr=5&el=-10
-Control servo motors with query parameters 'tr' and 'el' (traverse and elevation in degree) 
-
-## Port Forwarding
-
-If you want to reach your ESP32-CAM from the internet you need to have a static IP address. Most of ISPs provides it usually with a fee. After that, you need to configure your modem such that incoming requests from the internet go to desired local machine, your ESP. 
-
-Example configuration:
-
-all IPs:80 --> 192.168.1.100:80
-
-all IPs:81 --> 192.168.1.100:81
-
-However, if all the incoming requests go to the ESP, your MCU could not handle all the traffic.
-So, It would be wise to set a firewall or at least some rule in the modem. Lets assume that your ESP32-CAM has a local IP address 192.168.1.100, your modem's public IP is 1.2.3.4 and your server's IP is 5.6.7.8
-
-5.6.7.8:80 --> 192.168.1.100:80
-
-5.6.7.8:81 --> 192.168.1.100:81
-
-To sum up, if you are in the same network, you can send a request to ESP with local IP adress 192.168.1.100. If you are outside of the network you need to have a computer whose IP is 5.6.7.8 and then you can send a request to 1.2.3.4 to reach the ESP.
-
-## Backend Part
-
-Python Flask web server to broadcast mjpeg stream and to control servo motors to rotate the ESP32-CAM.
-
-Briefly, when clients opened the web page served by Flask Server, the server opens a single connection to ESP32-CAM and distributes received data to clients. Backend server basically have two responsibilities:
-
-* To access ESP32-CAM via the internet
-* To establish a single and secure connection to ESP32-CAM. Direct connection between clients and ESP32 would be dangerous, because ESP32's server is very simple and vulnerable in addition to its low processing power that cannot handle multiple requests. 
-
-![Image](./docs/seq.jpg)
-
-## Installation
-
-Create a .env file in the directory. It should be in the following format.
-
-```
-HTTP_AUTH_USERNAME=exampleUser
-HTTP_AUTH_PASSWORD=longNicePassword
-CAM_URL=http://<ip-address-of-esp>/mjpeg
-SERVO_URL=http://<ip-address-of-esp>/control_servo
+```c
+#define WIFI_SSID  "your-ssid"
+#define WIFI_PASS  "your-password"
 ```
 
-Note: The IP address could be local IP of ESP32-CAM if the server is running locally, otherwise it should be your static IP.
+Board settings:
+- Board: **AI Thinker ESP32-CAM**
+- Flash size: **4MB**
+- Partition: **Huge APP (3MB No OTA / 1MB SPIFFS)**
+- PSRAM: **OPI PSRAM**
 
-### Virtual Environment for Python
+Flash the same firmware to both boards — cameras are identified by IP address, not hostname.
 
-Create a python virtual environment for the server not to collide with the global python libs. 
-
+After boot, the Serial Monitor prints the MAC address and assigned IP:
 ```
-cd securityCam/server
-python -m venv VENV_CAM
-
-// activate venv (os dependent)
-Win: VENV_CAM\Scripts\activate.bat
-Linux: source VENV_CAM/bin/activate
-
-// install necessary python libs
-pip install -r requirement.txt
+MAC address: A0:A3:B3:2A:01:98
+Connected! IP: 192.168.8.13
 ```
 
-### Test with Flask's Server
-```
-python main.py
-```
-It should be accessible from internet (or could be locally accessible). 
+Reserve those IPs in your router's DHCP settings so they never change.
 
-Notes:
-- Don't forget to add a rule to allow the port specified (for example 5000 in this repo) in main.py for firewall. (or change the code to serve on a known port)
-- Don't forget to allocate enough buffer size for each jpeg frame in `client.request_buffers()`. Otherwise, it silently won't work. (py-mjpeg's bug or feature :D ) It is preconfigured for ESP32-CAM and should work with changing nothing.
+### 2. Configure the server
 
-## Deployment
-
-The flask app can be deployed with a web server and a wsgi as recommended, because flask's built-in server is vulnerable. To provide a reverse proxy Nginx and Gunicorn seem excellent choices. (only works on Linux)
-Install them following online tutorials.
-
-### Nginx configuration
-
-Create the following file to configure nginx web server.
-
-/etc/nginx/sites-available/example.conf
-```
-server {
-    listen 80;
-    server_name your-domain.com;
-
-    location / {
-        include proxy_params;
-        proxy_pass http://unix:/run/cam.gunicorn.sock;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_socket_keepalive on;
-        proxy_redirect off;
-        add_header Last-Modified $date_gmt;
-        add_header Cache-Control 'no-store, no-cache';
-        if_modified_since off;
-        expires off;
-        etag off;
-    }
-}
+```bash
+cd server
+cp .env.example .env
 ```
 
-Notes:
-- Cached images in browsers are a problem for streaming. This nginx configuration tries to solve this issue by saying to browsers please don't cache images that i'll send.
-- Don't forget add symlink to other nginx folder
-`ln -s /etc/nginx/sites-available/example.conf /etc/nginx/sites-enabled/` 
+Edit `.env`:
 
-### Gunicorn configuration
+```env
+HTTP_AUTH_USERNAME=admin
+HTTP_AUTH_PASSWORD=your-password
 
-Gunicorn is an alternative to Flask's built-in web server and communicates with Nginx. 
+CAMERA_1_URL=http://192.168.8.13/mjpeg
+CAMERA_2_URL=http://192.168.8.16/mjpeg
 
-Gunicorn duplicates flask instances for each worker. And my code has a global jpg producer (mjpeg-client). Because this global object is duplicated by wsgi, mjpeg-client will be duplicated as well.
-This means for each video stream, a socket will be opened to the ESP32-CAM that cannot handle. Wsgi should be configured not to duplicate flask instances.
-`--workers 1` will create only one instance. `--threads int` will create threads that shares the global object. Thread number will limit the maximum allowed user at a time, because every stream (MIME:x-mixed-replace makes it busy) blocks a thread.
+CONTROLLER_URL=http://192.168.x.x
+SIMULATION_MODE=true   # set false when hardware is connected
 
-My flask server has multiple client support but it causes fps drop. Later, maybe i'll use/write another mjpeg stream lib instead of py-mjpeg.
-
-Additionally, instead of starting gunicorn manually we can create a service that will be triggered automatically when request has come.
-
-/etc/systemd/system/cam.gunicorn.service
-```
-[Unit]
-Description=gunicorn daemon for cam
-Requires=cam.gunicorn.socket
-After=network.target
-
-[Service]
-User=root
-Group=www-data
-WorkingDirectory=path-to-project-folder/securityCam/server
-ExecStart=path-to-project-folder/securityCam/server/VENV_CAM/bin/gunicorn \
-          --access-logfile - \
-          --workers 1 \
-          --threads 5 \
-          --worker-class=gthread \
-          --bind unix:/run/cam.gunicorn.sock \
-          --timeout 600 \
-          wsgi:app
-
-[Install]
-WantedBy=multi-user.target
+HOST=127.0.0.1
+PORT=5001
 ```
 
-/etc/systemd/system/cam.gunicorn.socket
-```
-[Unit]
-Description=gunicorn socket for cam
+### 3. Install Python dependencies
 
-[Socket]
-ListenStream=/run/cam.gunicorn.sock
-
-[Install]
-WantedBy=sockets.target
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r server/requirements.txt
 ```
 
-After creating these files start services. Following bash commands provide info about how to stop it as well. 
-```
-// start services (gunicorn automatically triggers nginx)
-sudo systemctl start cam.gunicorn.socket
+### 4. Run with PM2
 
-// to see everything works correctly
-sudo systemctl status cam.gunicorn.socket // should be active
-file /run/cam.gunicorn.sock // output should be: /run/cam.gunicorn.sock: socket
-
-// if fails, how to see logs
-sudo journalctl -u cam.gunicorn.socket 
-
-// stop them (stop both of them, because they automatically trigger each other )
-sudo systemctl stop cam.gunicorn.socket // to stop socket
-sudo systemctl stop cam.gunicorn.service // to stop service
-
-// if you changed /etc/systemd/system/cam.gunicorn.service
-// run these to restart
-sudo systemctl daemon-reload
-sudo systemctl restart gunicorn
+```powershell
+pm2 start ecosystem.config.js
+pm2 save
+pm2 startup
 ```
 
-## Limitations or TODOs
+Or run directly for development:
 
-* Servo motors should not be connected directly to the MCU. Not a big deal. I was lazy, don't do it.
-* ESP32 and backend communicate with HTTP connection, not HTTPS which is undesirable. Both backend and embedded part should support HTTPS. Clients and backend communicate with HTTP as well, this could be solved relatively easy compared to the former without changing a code.
-* The python library py-mjpeg has some limitations about number of users. If multiple user connect to server at the same time, received frames distributed to all connected users so users cannot see some frames and experience fps drop. There are ways to solve this problem in addition to using another library.#   U A V - C a m e r a - M i n e - D r o n e  
- 
+```powershell
+cd server
+python app.py
+```
+
+Open `http://127.0.0.1:5001` in your browser.
+
+## Camera Discovery
+
+If you don't know your cameras' IP addresses, use the **Camera Discovery** panel in the dashboard:
+
+1. Click **Scan Network** — scans the local /24 subnet for devices on port 80
+2. Results show IP and MAC address
+3. Click **→ CAM1** or **→ CAM2** to assign a camera instantly
+
+The new URL is saved to `.env` and persists across server restarts.
+
+## Project Structure
+
+```
+├── ecosystem.config.js       PM2 config
+├── embedded/
+│   ├── cam/
+│   │   ├── cam.ino           ESP32-CAM firmware
+│   │   ├── CameraPins.h      AI-Thinker pin mapping
+│   │   └── Config_Template.h Copy → Config.h and fill credentials
+│   └── embedded.ino          ESP32 controller firmware (sensors, servo, UWB)
+├── server/
+│   ├── app.py                Flask application
+│   ├── config.py             Settings loaded from .env
+│   ├── hardware.py           ESP32 controller API client
+│   ├── static/
+│   │   ├── app.js            Dashboard frontend
+│   │   └── style.css
+│   ├── templates/index.html  Dashboard page
+│   ├── .env.example          Configuration template
+│   └── requirements.txt
+└── docs/
+    ├── overview.jpg
+    └── seq.jpg
+```
+
+## Notes
+
+- `Config.h` and `server/.env` are excluded from the repository — they contain Wi-Fi credentials and passwords. Use `Config_Template.h` and `.env.example` as starting points.
+- Port 5000 is blocked on Windows by Hyper-V (PID 4). Use PORT=5001 or higher.
+- The ESP32-CAM HTTP server handles one MJPEG connection at a time. The dashboard connects directly from the browser to each camera — no Flask proxy — so both streams are independent.
