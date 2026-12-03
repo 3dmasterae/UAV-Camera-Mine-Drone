@@ -3,7 +3,7 @@ module.exports = {
     {
       name: 'uav-camera-mine-drone',
       script: __dirname + '/server/app.py',
-      interpreter: __dirname + '/.venv/bin/python.exe',
+      interpreter: __dirname + '/.venv311/Scripts/python.exe',
       cwd: __dirname + '/server',
       watch: false,
       autorestart: true,

@@ -1,0 +1,23 @@
+version: "3.8"
+
+# Mosquitto MQTT broker for the UAV demining drone demo.
+# Ports:
+#   1883  — MQTT over TCP (used by ESP32 boards, Python simulator, Flask server)
+#   9001  — MQTT over WebSockets (reserved — UI currently subscribes via server)
+#
+# Start:   docker compose -f infra/docker-compose.yml up -d
+# Logs:    docker compose -f infra/docker-compose.yml logs -f mosquitto
+# Stop:    docker compose -f infra/docker-compose.yml down
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0
+    container_name: uav-mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto/config:/mosquitto/config
+      - ./mosquitto/data:/mosquitto/data
+      - ./mosquitto/log:/mosquitto/log

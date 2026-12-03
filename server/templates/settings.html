@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Settings · UAV Camera Mine Drone</title>
+  <link rel="stylesheet" href="{{ static_v('style.css') }}">
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────────────────── -->
+<header class="header">
+  <div class="header-left">
+    <a href="/" class="hdr-back" title="Back to dashboard">←</a>
+    <span class="header-title">SETTINGS</span>
+  </div>
+  <div class="header-right">
+    <span class="hdr-ts">UAV Camera Mine Drone</span>
+  </div>
+</header>
+
+<main class="dashboard">
+
+  <!-- ── Cameras ────────────────────────────────────────────────────────── -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span class="panel-title">CAMERAS</span>
+      <button class="btn btn-sm" id="btn-scan" onclick="scanCameras()">⟳ Scan Network</button>
+    </div>
+    <div class="panel-body">
+      <div class="settings-note">
+        Camera 2 is the MLX90640 thermal stream — its source is auto-discovered via mDNS
+        (<code>_thermal._tcp.local.</code>) and cannot be overridden from here.
+        Only Camera 1 (the HTTP MJPEG source) is configurable below.
+      </div>
+      <div class="disc-url-row">
+        <span class="disc-label">CAM 1</span>
+        <input class="disc-input" id="disc-cam1-url" type="text"
+               placeholder="http://…/mjpeg" spellcheck="false"
+               value="{{ cam1_url }}">
+        <button class="btn btn-sm" onclick="applyCamera('cam1')">Apply</button>
+      </div>
+      <div id="disc-status" class="disc-status" style="display:none"></div>
+      <div id="disc-results" class="disc-results"></div>
+    </div>
+  </div>
+
+  <!-- ── Mission tuning ─────────────────────────────────────────────────── -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span class="panel-title">MISSION TUNING</span>
+    </div>
+    <div class="panel-body">
+      <div class="settings-note">
+        These drive the operator dashboard behaviour. Change them in
+        <code>server/.env</code> and restart the server.
+      </div>
+      <div class="kv-row"><span class="kv-k">Safe altitude range</span>  <span class="kv-v" id="s-alt-range">—</span></div>
+      <div class="kv-row"><span class="kv-k">Clear-dust cycle</span>     <span class="kv-v" id="s-clear-dust">—</span></div>
+      <div class="kv-row"><span class="kv-k">Gate open duration</span>   <span class="kv-v" id="s-gate-open">—</span></div>
+      <div class="kv-row"><span class="kv-k">Detection debounce</span>   <span class="kv-v" id="s-detect-streak">—</span></div>
+    </div>
+  </div>
+
+  <!-- ── Runtime ────────────────────────────────────────────────────────── -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span class="panel-title">RUNTIME</span>
+    </div>
+    <div class="panel-body">
+      <div class="kv-row"><span class="kv-k">Simulation mode</span><span class="kv-v" id="s-sim">—</span></div>
+      <div class="kv-row"><span class="kv-k">Poll interval</span>  <span class="kv-v" id="s-poll">—</span></div>
+      <div class="kv-row"><span class="kv-k">Thermal mDNS</span>   <span class="kv-v">_thermal._tcp.local.</span></div>
+    </div>
+  </div>
+
+</main>
+
+<script>
+  // Settings page is self-contained. Reuses /api/scan-cameras and /api/set-camera
+  // from the main backend; does not load app.js (which is dashboard-only).
+  const el = (id) => document.getElementById(id);
+
+  async function loadConfig() {
+    try {
+      const r = await fetch('/api/config');
+      if (!r.ok) throw new Error(r.status);
+      const d = await r.json();
+      el('s-alt-range').textContent    = `${d.safe_alt_min_cm}–${d.safe_alt_max_cm} cm`;
+      el('s-clear-dust').textContent   = `${d.clear_dust_secs} s`;
+      el('s-gate-open').textContent    = `${d.gate_open_secs} s`;
+      el('s-detect-streak').textContent = `${d.detect_streak} consecutive readings`;
+      el('s-sim').textContent  = d.simulation_mode ? 'ON' : 'off';
+      el('s-poll').textContent = d.poll_interval_ms + ' ms';
+    } catch (e) {
+      console.warn('Config load failed:', e);
+    }
+  }
+
+  async function scanCameras() {
+    const btn = el('btn-scan');
+    const status  = el('disc-status');
+    const results = el('disc-results');
+    btn.disabled = true;
+    btn.textContent = '⟳ Scanning…';
+    status.style.display = 'block';
+    status.textContent   = 'Scanning local subnet…';
+    results.innerHTML    = '';
+    try {
+      const r = await fetch('/api/scan-cameras');
+      const d = await r.json();
+      if (d.error) throw new Error(d.error);
+      status.textContent = `Scanned ${d.subnet} — ${d.found.length} host(s) with port 80 open.`;
+      results.innerHTML = d.found.map(h => `
+        <div class="disc-result-row">
+          <span class="disc-ip">${h.ip}</span>
+          <span class="disc-mac">${h.mac}</span>
+          <button class="btn btn-sm" onclick="fillCamera('${h.ip}')">→ CAM1</button>
+        </div>
+      `).join('');
+    } catch (e) {
+      status.textContent = 'Scan failed: ' + e.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '⟳ Scan Network';
+    }
+  }
+
+  function fillCamera(ip) {
+    el('disc-cam1-url').value = `http://${ip}/mjpeg`;
+  }
+
+  async function applyCamera(cam) {
+    const input = el(`disc-${cam}-url`);
+    const url = input.value.trim();
+    if (!url) return;
+    const r = await fetch('/api/set-camera', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ cam, url }),
+    });
+    const d = await r.json();
+    const status = el('disc-status');
+    status.style.display = 'block';
+    status.textContent = d.success
+      ? `Applied ${cam} = ${d.url} (reload the dashboard to see the change)`
+      : `Error: ${d.error || 'unknown'}`;
+  }
+
+  loadConfig();
+</script>
+
+</body>
+</html>

@@ -1,5 +1,6 @@
 # Python
 .venv/
+.venv311/
 **/VENV_CAM/
 **/__pycache__/
 *.pyc
@@ -7,7 +8,18 @@
 
 # Credentials / local config
 embedded/cam/Config.h
+firmware/include/secrets.h
 server/.env
+
+# Mission snapshots + log — generated at runtime
+server/snapshots/
+
+# Mosquitto runtime state
+infra/mosquitto/data/
+infra/mosquitto/log/
+
+# Old firmware dir (replaced by firmware/ and legacy/)
+embedded/
 
 # Claude Code local settings
 .claude/

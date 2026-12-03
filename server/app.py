@@ -4,6 +4,7 @@ UAV Camera Mine Drone — Flask backend
 
 import datetime
 import ipaddress
+import json
 import logging
 import os
 import socket as _socket
@@ -18,6 +19,10 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import config
 import hardware
+import thermal
+import mqtt_bus
+import mission
+from flask_sock import Sock
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -28,6 +33,7 @@ app = Flask(
     static_folder="static",
     static_url_path="/static",
 )
+sock = Sock(app)
 
 
 @app.context_processor
@@ -111,8 +117,21 @@ def index():
     return render_template(
         "index.html",
         simulation_mode=config.SIMULATION_MODE,
+        camera_url="/stream/cam1",   # ESP32-CAM MJPEG (drone camera)
+        thermal_url="/stream/cam2",  # MLX90640 thermal
+        safe_alt_min_cm=config.SAFE_ALT_MIN_CM,
+        safe_alt_max_cm=config.SAFE_ALT_MAX_CM,
+        clear_dust_secs=config.CLEAR_DUST_SECS,
+        gate_open_secs=config.GATE_OPEN_SECS,
+    )
+
+
+@app.route("/settings")
+@auth.login_required
+def settings():
+    return render_template(
+        "settings.html",
         cam1_url=config.CAMERA_1_URL,
-        cam2_url=config.CAMERA_2_URL,
     )
 
 
@@ -127,7 +146,11 @@ def stream_cam1():
 
 @app.route("/stream/cam2")
 def stream_cam2():
-    return _stream_route("cam2", config.CAMERA_2_URL)
+    """Right camera is the MLX90640 thermal stream, not an HTTP MJPEG proxy."""
+    return Response(
+        stream_with_context(thermal.mjpeg_frames()),
+        content_type="multipart/x-mixed-replace; boundary=frame",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -161,13 +184,15 @@ def api_events():
 @auth.login_required
 def api_config():
     return jsonify({
-        "simulation_mode":       config.SIMULATION_MODE,
-        "near_threshold_m":      config.NEAR_THRESHOLD_M,
-        "far_threshold_m":       config.FAR_THRESHOLD_M,
-        "stability_threshold_m": config.STABILITY_THRESHOLD_M,
-        "poll_interval_ms":      2000,
-        "cam1_url":              config.CAMERA_1_URL,
-        "cam2_url":              config.CAMERA_2_URL,
+        "simulation_mode":  config.SIMULATION_MODE,
+        "safe_alt_min_cm":  config.SAFE_ALT_MIN_CM,
+        "safe_alt_max_cm":  config.SAFE_ALT_MAX_CM,
+        "clear_dust_secs":  config.CLEAR_DUST_SECS,
+        "gate_open_secs":   config.GATE_OPEN_SECS,
+        "detect_streak":    config.DETECT_STREAK,
+        "poll_interval_ms": 2000,
+        "cam1_url":         config.CAMERA_1_URL,
+        "cam2_url":         "/stream/cam2",
     })
 
 
@@ -297,12 +322,192 @@ def api_emergency_stop():
 
 
 # ---------------------------------------------------------------------------
+# Mission REST + WebSocket
+# ---------------------------------------------------------------------------
+
+@app.route("/api/mission/state")
+@auth.login_required
+def api_mission_state():
+    return jsonify({
+        "mission_state": mission.current_state(),
+        "bus":           mqtt_bus.snapshot(),
+    })
+
+
+@app.route("/api/mission/clear-dust", methods=["POST"])
+@auth.login_required
+def api_mission_clear_dust():
+    return jsonify(mission.clear_dust())
+
+
+@app.route("/api/mission/release", methods=["POST"])
+@auth.login_required
+def api_mission_release():
+    return jsonify(mission.release_neutralizer())
+
+
+@app.route("/api/mission/reset", methods=["POST"])
+@auth.login_required
+def api_mission_reset():
+    return jsonify(mission.reset_mission())
+
+
+@app.route("/api/mission/stop-all", methods=["POST"])
+@auth.login_required
+def api_mission_stop_all():
+    return jsonify(mission.stop_all())
+
+
+@app.route("/api/mission/manual-fan", methods=["POST"])
+@auth.login_required
+def api_mission_manual_fan():
+    body = request.get_json(silent=True) or {}
+    return jsonify(mission.manual_fan(bool(body.get("on"))))
+
+
+@app.route("/api/mission/manual-gate", methods=["POST"])
+@auth.login_required
+def api_mission_manual_gate():
+    body = request.get_json(silent=True) or {}
+    return jsonify(mission.manual_gate(int(body.get("angle", 90))))
+
+
+@app.route("/api/mission/log")
+@auth.login_required
+def api_mission_log():
+    return jsonify(mission.log_snapshot())
+
+
+@app.route("/api/mission/export")
+@auth.login_required
+def api_mission_export():
+    fmt = request.args.get("fmt", "json")
+    log = mission.log_snapshot()
+    if fmt == "csv":
+        import csv, io
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["ts", "mission_id", "kind", "state", "note", "alt_cm", "thermal_max", "snapshot"])
+        for e in log:
+            writer.writerow([e.get(k, "") for k in ("ts", "mission_id", "kind", "state",
+                                                     "note", "alt_cm", "thermal_max", "snapshot")])
+        return Response(buf.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=mission.csv"})
+    if fmt == "zip":
+        import zipfile, io as _io
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("mission.json", json.dumps(log, indent=2, default=str))
+            # Bundle every snapshot that still exists on disk
+            snap_root = config.SNAPSHOT_DIR
+            for root, _, files in os.walk(snap_root):
+                for fn in files:
+                    if fn.endswith(".jpg"):
+                        p = os.path.join(root, fn)
+                        arc = os.path.relpath(p, snap_root)
+                        zf.write(p, arcname=f"snapshots/{arc}")
+        buf.seek(0)
+        return Response(buf.getvalue(), mimetype="application/zip",
+                        headers={"Content-Disposition": "attachment; filename=mission.zip"})
+    return Response(json.dumps(log, indent=2, default=str), mimetype="application/json",
+                    headers={"Content-Disposition": "attachment; filename=mission.json"})
+
+
+@app.route("/snapshots/<path:relpath>")
+@auth.login_required
+def serve_snapshot(relpath):
+    """Serve a snapshot file for download/display from the mission log."""
+    from flask import send_from_directory
+    return send_from_directory(config.SNAPSHOT_DIR, relpath)
+
+
+# ── WebSocket: push live bus + mission state to the browser ────────────────
+
+_ws_clients: list = []
+_ws_lock = threading.Lock()
+
+
+def _fanout_to_ws(msg: dict) -> None:
+    import json as _json
+    body = _json.dumps(msg, default=str)
+    with _ws_lock:
+        stale = []
+        for ws in _ws_clients:
+            try:
+                ws.send(body)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            try:
+                _ws_clients.remove(ws)
+            except ValueError:
+                pass
+
+
+def _bus_tick() -> None:
+    """Every 500 ms broadcast the latest bus snapshot (altitude, mine, thermal, dots)."""
+    import json as _json
+    while True:
+        time.sleep(0.5)
+        try:
+            msg = {
+                "type":          "bus",
+                "bus":           mqtt_bus.snapshot(),
+                "mission_state": mission.current_state(),
+            }
+            _fanout_to_ws(msg)
+        except Exception as exc:
+            logger.debug("bus tick failed: %s", exc)
+
+
+@sock.route("/ws")
+def ws_route(ws):
+    import json as _json
+    with _ws_lock:
+        _ws_clients.append(ws)
+    # Push the current snapshot immediately so the UI doesn't start empty.
+    try:
+        ws.send(_json.dumps({
+            "type":          "bootstrap",
+            "bus":           mqtt_bus.snapshot(),
+            "mission_state": mission.current_state(),
+            "log":           mission.log_snapshot(limit=100),
+        }, default=str))
+    except Exception:
+        pass
+    try:
+        while True:
+            # Receive is only used to detect client disconnect; UI uses REST for commands.
+            msg = ws.receive(timeout=30)
+            if msg is None:
+                break
+    except Exception:
+        pass
+    finally:
+        with _ws_lock:
+            try:
+                _ws_clients.remove(ws)
+            except ValueError:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _bootstrap_background():
+    """Start MQTT bus, mission engine, thermal worker, and WS ticker."""
+    mqtt_bus.start()
+    mission.start()
+    mission.register_listener(_fanout_to_ws)
+    threading.Thread(target=_esp32_monitor, daemon=True, name="esp32-monitor").start()
+    threading.Thread(target=_bus_tick,      daemon=True, name="ws-bus-tick").start()
+    thermal.start()
+
+
 if __name__ == "__main__":
     log_event("system", "Dashboard server started")
-
-    threading.Thread(target=_esp32_monitor, daemon=True, name="esp32-monitor").start()
-
+    _bootstrap_background()
+    log_event("system", f"MQTT broker: {config.MQTT_HOST}:{config.MQTT_PORT} (enabled={config.MQTT_ENABLED})")
+    log_event("camera", "MLX90640 thermal worker started (mDNS: _thermal._tcp.local.)")
     app.run(host=config.HOST, port=config.PORT, debug=False, threaded=True)

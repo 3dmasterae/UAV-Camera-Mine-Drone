@@ -3,314 +3,243 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>UAV Camera Mine Drone</title>
+  <title>UAV Demining Drone — Operator</title>
   <link rel="stylesheet" href="{{ static_v('style.css') }}">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+  <script>
+    // Early stubs so <img onload>/<img onerror> never throw during parse.
+    window.camOnline = function (id) { window._pendingCam = Object.assign(window._pendingCam || {}, { [id]: 'online' }); };
+    window.camError  = function (id) { window._pendingCam = Object.assign(window._pendingCam || {}, { [id]: 'error'  }); };
+
+    // Server-injected mission constants. Live data arrives in commit 2 (simulator).
+    window.MISSION_CFG = {
+      camera_url:        {{ camera_url|tojson }},
+      thermal_url:       {{ thermal_url|tojson }},
+      safe_alt_min_cm:   {{ safe_alt_min_cm }},
+      safe_alt_max_cm:   {{ safe_alt_max_cm }},
+      clear_dust_secs:   {{ clear_dust_secs }},
+      gate_open_secs:    {{ gate_open_secs }},
+      simulation_mode:   {{ simulation_mode|tojson }},
+      // Commit-1 only: drive the whole UI off a browser-side mock so the layout
+      // and state machine are reviewable without hardware or a broker.
+      mock_mode:         true,
+    };
+  </script>
 </head>
 <body>
 
-<!-- ── Header ──────────────────────────────────────────────────────────── -->
+<!-- ── Top bar ────────────────────────────────────────────────────────────── -->
 <header class="header">
   <div class="header-left">
-    <span class="header-title">UAV CAMERA MINE DRONE</span>
-    <span class="badge badge-demo">DEMO MODE</span>
-    {% if simulation_mode %}
-    <span class="badge badge-sim">SIMULATION</span>
-    {% endif %}
+    <span class="header-title">UAV DEMINING DRONE</span>
+    <span class="mission-state-badge" id="mission-state-badge" data-state="SEARCHING">▶ SEARCHING</span>
   </div>
   <div class="header-right">
-    <div class="hdr-device">
-      <span class="dot" id="dot-esp32"></span>ESP32
-    </div>
-    <div class="hdr-device">
-      <span class="dot" id="dot-cam1"></span>CAM1
-    </div>
-    <div class="hdr-device">
-      <span class="dot" id="dot-cam2"></span>CAM2
-    </div>
-    <div class="hdr-device">
-      <span class="dot" id="dot-uwb"></span>UWB
-    </div>
-    <div class="hdr-device">
-      <span class="dot" id="dot-system"></span>
-    </div>
-    <span class="hdr-ts">Updated: <span id="last-update">—</span></span>
+    <div class="hdr-device"><span class="dot" id="dot-drone"></span>DRONE</div>
+    <div class="hdr-device"><span class="dot" id="dot-camera"></span>CAMERA</div>
+    <div class="hdr-device"><span class="dot" id="dot-mine"></span>MINE-SIM</div>
+    <span class="hdr-ts" id="clock">—</span>
+    <a class="hdr-settings-link" href="/settings" title="Settings">⚙</a>
   </div>
 </header>
 
-<!-- ── Dashboard ───────────────────────────────────────────────────────── -->
+<!-- ── Alert banner (hidden until MINE_DETECTED+) ─────────────────────────── -->
+<div class="mission-alert" id="mission-alert" hidden>
+  <span class="mission-alert-text">⚠ MINE DETECTED BELOW DRONE</span>
+  <span class="mission-alert-meta">
+    altitude <strong id="alert-alt">—</strong> cm
+    &nbsp;·&nbsp; thermal max <strong id="alert-thermal">—</strong> °C
+  </span>
+  <button class="btn btn-sm" id="btn-mute-alert" title="Mute alert sound">🔇</button>
+</div>
+
 <main class="dashboard">
 
-  <!-- ── Cameras ────────────────────────────────────────────────────────── -->
-  <div class="camera-row">
+  <!-- ── Drone view + altitude ─────────────────────────────────────────────── -->
+  <div class="drone-row">
 
-    <!-- Camera 1 -->
-    <div class="panel">
+    <!-- Drone camera (with optional thermal overlay) -->
+    <div class="panel drone-view-panel">
       <div class="panel-hdr">
-        <span class="panel-title">CAMERA 1 — FRONT VIEW</span>
-        <span class="dot" id="dot-cam1-footer"></span>
-      </div>
-      <div class="camera-viewport">
-        <img id="cam1-feed" src="{{ cam1_url }}" alt="Camera 1"
-             onload="camOnline('cam1')" onerror="camError('cam1')">
-        <div class="cam-overlay" id="cam1-overlay">
-          <span class="cam-msg" id="cam1-msg">Loading stream…</span>
-          <button class="btn btn-sm" onclick="reconnectCam('cam1')">Reconnect</button>
+        <span class="panel-title">DRONE VIEW</span>
+        <div class="view-mode-switch" id="view-mode-switch">
+          <button class="view-btn active" data-mode="camera">Camera</button>
+          <button class="view-btn" data-mode="thermal">Thermal</button>
+          <button class="view-btn" data-mode="overlay">Overlay</button>
         </div>
+        <button class="btn btn-sm cam-fs-btn" title="Fullscreen"
+                onclick="toggleCamFullscreen('drone-view')">⛶</button>
+      </div>
+      <div class="camera-viewport drone-view" id="drone-view-viewport" data-mode="camera">
+        <img id="camera-feed" class="feed-base" src="{{ camera_url }}" alt="Drone camera"
+             onload="camOnline('camera')" onerror="camError('camera')">
+        <img id="thermal-feed" class="feed-overlay" src="{{ thermal_url }}" alt="Thermal"
+             onload="camOnline('thermal')" onerror="camError('thermal')">
+        <div class="cam-overlay" id="drone-view-overlay">
+          <span class="cam-msg" id="drone-view-msg">Loading drone camera…</span>
+          <button class="btn btn-sm" onclick="reconnectCam('camera')">Reconnect</button>
+        </div>
+        <div class="overlay-opacity-wrap">
+          <label>Thermal <input type="range" min="0" max="100" value="50" id="thermal-opacity"></label>
+        </div>
+        <div class="thermal-stats-strip" id="thermal-stats-strip">
+          min <strong id="t-min">—</strong> · max <strong id="t-max">—</strong> · avg <strong id="t-avg">—</strong> °C
+        </div>
+        <div class="hot-pixel-marker" id="hot-pixel-marker" hidden></div>
+        <button class="cam-fs-exit" onclick="exitCamFullscreen()" title="Exit fullscreen (Esc)">✕</button>
       </div>
       <div class="cam-footer">
-        <span style="color:var(--text-3);font-size:0.72rem;font-family:var(--mono)">Camera 1 · Front</span>
+        <span class="footer-note">ESP32-CAM (HTTP MJPEG) · MLX90640 thermal (MQTT in commit 2)</span>
       </div>
     </div>
 
-    <!-- Camera 2 -->
-    <div class="panel">
+    <!-- Altitude -->
+    <div class="panel altitude-panel">
       <div class="panel-hdr">
-        <span class="panel-title">CAMERA 2 — SECONDARY VIEW</span>
-        <span class="dot" id="dot-cam2-footer"></span>
+        <span class="panel-title">ALTITUDE</span>
+        <span class="stag" id="alt-safety-stag">UNKNOWN</span>
       </div>
-      <div class="camera-viewport">
-        <img id="cam2-feed" src="{{ cam2_url }}" alt="Camera 2"
-             onload="camOnline('cam2')" onerror="camError('cam2')">
-        <div class="cam-overlay" id="cam2-overlay">
-          <span class="cam-msg" id="cam2-msg">Loading stream…</span>
-          <button class="btn btn-sm" onclick="reconnectCam('cam2')">Reconnect</button>
+      <div class="panel-body altitude-body">
+        <div class="alt-big">
+          <span class="alt-num" id="alt-cm">—</span>
+          <span class="alt-unit">cm</span>
         </div>
-      </div>
-      <div class="cam-footer">
-        <span style="color:var(--text-3);font-size:0.72rem;font-family:var(--mono)">Camera 2 · Secondary</span>
-      </div>
-    </div>
-
-  </div><!-- /camera-row -->
-
-  <!-- ── Sensors ────────────────────────────────────────────────────────── -->
-  <div class="sensors-row">
-
-    <!-- UWB Distance -->
-    <div class="panel">
-      <div class="panel-hdr">
-        <span class="panel-title">UWB DISTANCE</span>
-        <span class="stag nodata" id="uwb-stag">NO DATA</span>
-      </div>
-      <div class="panel-body">
-        <div class="big-value">
-          <span class="big-number" id="uwb-distance">--</span>
-          <span class="big-unit">m</span>
+        <div class="alt-gauge" id="alt-gauge">
+          <div class="alt-gauge-safe" id="alt-gauge-safe"></div>
+          <div class="alt-gauge-marker" id="alt-gauge-marker"></div>
+          <div class="alt-gauge-labels">
+            <span>0</span>
+            <span id="alt-gauge-max">150</span>
+          </div>
         </div>
-        <div class="trend" id="uwb-trend">— STABLE</div>
-        <div class="meta-row">
-          <span class="lbl">Quality</span>
-          <span id="uwb-quality">—</span>
-        </div>
-        <div class="meta-row">
-          <span class="lbl">Last valid</span>
-          <span id="uwb-last-valid">—</span>
+        <div class="alt-range-note">
+          Safe: <span id="alt-safe-range">{{ safe_alt_min_cm }}–{{ safe_alt_max_cm }}</span> cm
         </div>
         <div class="chart-wrap">
-          <canvas id="uwb-chart"></canvas>
+          <canvas id="alt-chart"></canvas>
         </div>
       </div>
     </div>
 
-    <!-- Ultrasonic Sensors -->
-    <div class="panel" style="display:flex;flex-direction:column;">
-      <div class="panel-hdr">
-        <span class="panel-title">ULTRASONIC SENSORS (HC-SR04)</span>
-      </div>
-      <div class="us-grid" style="flex:1;">
-        <!-- Drone downward -->
-        <div class="us-item">
-          <div class="us-label">DRONE ↓</div>
-          <div class="us-sublabel">Downward-facing sensor</div>
-          <div class="us-value">
-            <span class="us-number" id="us-drone-val">--</span>
-            <span class="us-unit">cm</span>
-          </div>
-          <span class="stag nodata" id="us-drone-stag">UNKNOWN</span>
-          <div class="us-meta">Updated: <span id="us-drone-time">—</span></div>
-        </div>
-        <div class="us-divider"></div>
-        <!-- Target upward -->
-        <div class="us-item">
-          <div class="us-label">TARGET ↑</div>
-          <div class="us-sublabel">Upward-facing sensor</div>
-          <div class="us-value">
-            <span class="us-number" id="us-target-val">--</span>
-            <span class="us-unit">cm</span>
-          </div>
-          <span class="stag nodata" id="us-target-stag">UNKNOWN</span>
-          <div class="us-meta">Updated: <span id="us-target-time">—</span></div>
-        </div>
-      </div>
-      <div class="align-note">
-        ⚠ Alignment indication is experimental — not proof of exact horizontal positioning.
-      </div>
-    </div>
+  </div>
 
-  </div><!-- /sensors-row -->
-
-  <!-- ── System Interpretation + Hardware Status ──────────────────────── -->
-  <div class="status-row">
-
-    <!-- System Interpretation -->
-    <div class="panel">
-      <div class="panel-hdr">
-        <span class="panel-title">SYSTEM STATUS</span>
-      </div>
-      <div class="panel-body">
-        <div class="interp-list">
-          <div class="interp-item">
-            <span>UWB</span>
-            <span class="stag nodata" id="interp-uwb">NO DATA</span>
-          </div>
-          <div class="interp-item">
-            <span>Drone Sensor</span>
-            <span class="stag nodata" id="interp-drone-us">NO DATA</span>
-          </div>
-          <div class="interp-item">
-            <span>Target Sensor</span>
-            <span class="stag nodata" id="interp-target-us">NO DATA</span>
-          </div>
-          <div class="interp-item" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-            <span style="font-weight:bold">Overall</span>
-            <span class="stag nodata lg" id="interp-overall">NO DATA</span>
-          </div>
-          <div class="interp-item">
-            <span>Proximity</span>
-            <span class="stag nodata" id="interp-proximity">—</span>
-          </div>
-        </div>
-        {% if simulation_mode %}
-        <div id="sim-watermark" style="margin-top:14px;padding:6px 10px;background:var(--yellow-bg);border:1px solid rgba(210,153,34,0.3);border-radius:4px;font-size:0.7rem;color:var(--yellow);font-family:var(--mono);">
-          ⚠ SIMULATION — readings are not from real hardware
-        </div>
-        {% endif %}
-      </div>
-    </div>
-
-    <!-- Hardware Status -->
-    <div class="panel">
-      <div class="panel-hdr">
-        <span class="panel-title">HARDWARE STATUS</span>
-      </div>
-      <div class="panel-body">
-        <div class="hw-grid">
-          <div class="hw-item"><span class="dot" id="hw-esp32"></span>ESP32-S3</div>
-          <div class="hw-item"><span class="dot" id="hw-uwb-drone"></span>UWB (Drone)</div>
-          <div class="hw-item"><span class="dot" id="hw-uwb-target"></span>UWB (Target)</div>
-          <div class="hw-item"><span class="dot" id="hw-us-drone"></span>HC-SR04 Drone</div>
-          <div class="hw-item"><span class="dot" id="hw-us-target"></span>HC-SR04 Target</div>
-          <div class="hw-item"><span class="dot" id="hw-buzzer"></span>Buzzer</div>
-          <div class="hw-item"><span class="dot" id="hw-led-green"></span>LED Green</div>
-          <div class="hw-item"><span class="dot" id="hw-led-yellow"></span>LED Yellow</div>
-          <div class="hw-item"><span class="dot" id="hw-led-red"></span>LED Red</div>
-          <div class="hw-item"><span class="dot" id="hw-servo"></span>Servo</div>
-          <div class="hw-item" style="grid-column:span 2">
-            <span class="dot" id="hw-wifi"></span>
-            Wi-Fi&nbsp;<span id="hw-wifi-rssi" style="color:var(--text-3)">—</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-  </div><!-- /status-row -->
-
-  <!-- ── Manual Controls ────────────────────────────────────────────────── -->
-  <div class="panel">
+  <!-- ── Mission actions ───────────────────────────────────────────────────── -->
+  <div class="panel mission-actions-panel">
     <div class="panel-hdr">
-      <span class="panel-title">MANUAL DEMO CONTROLS</span>
-      <span class="badge" style="background:var(--red-bg);color:var(--red);border:1px solid var(--red)">HUMAN ACTION REQUIRED</span>
+      <span class="panel-title">MISSION ACTIONS</span>
+      <button class="btn btn-estop" id="btn-stop-all">■ STOP ALL</button>
     </div>
-    <div class="panel-body">
-      <div class="controls-grid">
-        <label class="toggle-wrap">
-          <input type="checkbox" id="servo-toggle" disabled onchange="toggleServo(this.checked)">
-          <span class="toggle-track"></span>
-          <span>Enable Servo</span>
+    <div class="actions-grid">
+
+      <div class="action-card" data-action="clear-dust" data-enable-state="MINE_DETECTED,CLEARING_DUST">
+        <div class="action-step">①</div>
+        <div class="action-title">CLEAR DUST</div>
+        <div class="action-sub">Blow dust off the mine with the fan</div>
+        <button class="btn btn-primary" id="btn-clear-dust">
+          Clear dust ({{ clear_dust_secs }}s)
+        </button>
+        <div class="action-state">
+          Fan: <span id="fan-state">OFF</span>
+          <span id="fan-countdown" class="action-countdown"></span>
+        </div>
+        <label class="action-manual">
+          <input type="checkbox" id="fan-manual"> manual toggle
         </label>
-        <button class="btn btn-release" id="btn-release" onclick="demoRelease()" disabled>
-          ▶ Release Demo Marker
-        </button>
-        <button class="btn btn-estop" id="btn-estop" onclick="emergencyStop()">
-          ■ EMERGENCY STOP
-        </button>
-        <button class="btn" onclick="resetDashboard()">
-          ↺ Reset Dashboard
-        </button>
       </div>
-      <div class="ctrl-status" id="ctrl-status">Initialising…</div>
-      <div class="ctrl-notice">
-        ⚠ This browser button cannot guarantee physical safety if the controller or network has failed.
-        Use the physical emergency / servo-enable switch for hardware-level safety.
-        The servo must never activate automatically based on any sensor reading.
+
+      <div class="action-card" data-action="neutralize" data-enable-state="CLEARING_DUST">
+        <div class="action-step">②</div>
+        <div class="action-title">RELEASE NEUTRALIZER</div>
+        <div class="action-sub">Open gate for {{ gate_open_secs }}s, then close</div>
+        <button class="btn btn-danger" id="btn-neutralize">Release neutralizer</button>
+        <div class="action-state">
+          Gate: <span id="gate-state">CLOSED</span>
+          <span id="gate-countdown" class="action-countdown"></span>
+        </div>
       </div>
+
+      <div class="action-card" data-action="reset" data-enable-state="*">
+        <div class="action-step">③</div>
+        <div class="action-title">RESET MISSION</div>
+        <div class="action-sub">Fan off · gate closed · back to SEARCHING</div>
+        <button class="btn" id="btn-reset">Reset mission</button>
+      </div>
+
     </div>
   </div>
 
-  <!-- ── Camera Discovery ─────────────────────────────────────────────────── -->
-  <div class="panel">
+  <!-- ── Mission log ───────────────────────────────────────────────────────── -->
+  <div class="panel mission-log-panel">
     <div class="panel-hdr">
-      <span class="panel-title">CAMERA DISCOVERY</span>
-      <button class="btn btn-sm" id="btn-scan" onclick="scanCameras()">⟳ Scan Network</button>
-    </div>
-    <div class="panel-body">
-      <div class="disc-url-row">
-        <span class="disc-label">CAM 1</span>
-        <input class="disc-input" id="disc-cam1-url" type="text" placeholder="http://…/mjpeg" spellcheck="false">
-        <button class="btn btn-sm" onclick="applyCamera('cam1')">Apply</button>
-      </div>
-      <div class="disc-url-row">
-        <span class="disc-label">CAM 2</span>
-        <input class="disc-input" id="disc-cam2-url" type="text" placeholder="http://…/mjpeg" spellcheck="false">
-        <button class="btn btn-sm" onclick="applyCamera('cam2')">Apply</button>
-      </div>
-      <div id="disc-status" class="disc-status" style="display:none"></div>
-      <div id="disc-results" class="disc-results"></div>
-    </div>
-  </div>
-
-  <!-- ── Event Log ──────────────────────────────────────────────────────── -->
-  <div class="panel">
-    <div class="panel-hdr">
-      <span class="panel-title">EVENT LOG</span>
+      <span class="panel-title">MISSION LOG</span>
       <div class="log-controls">
-        <select class="log-filter" id="log-filter" onchange="filterLog()">
-          <option value="">All events</option>
-          <option value="camera">Camera</option>
-          <option value="sensor">Sensor</option>
-          <option value="control">Control</option>
-          <option value="system">System</option>
+        <select id="log-filter">
+          <option value="">All</option>
+          <option value="state">State changes</option>
+          <option value="action">Actions</option>
+          <option value="safety">Safety</option>
         </select>
-        <button class="btn btn-sm" onclick="clearLog()">Clear</button>
+        <button class="btn btn-sm" id="btn-export-json">Export JSON</button>
+        <button class="btn btn-sm" id="btn-export-csv">Export CSV</button>
+        <button class="btn btn-sm" id="btn-export-zip" title="ZIP with snapshots (commit 7)">Export ZIP</button>
       </div>
     </div>
-    <div class="log-entries" id="log-entries">
-      <div class="log-entry">
-        <span class="log-time">—</span>
-        <span class="log-type">[system]</span>
-        <span class="log-msg">Dashboard loaded</span>
-      </div>
+    <div class="log-entries" id="mission-log">
+      <!-- rendered from JS -->
     </div>
   </div>
+
+  <!-- ── Engineering (collapsed) ───────────────────────────────────────────── -->
+  <details class="panel engineering-panel">
+    <summary class="panel-hdr">
+      <span class="panel-title">▸ ENGINEERING / DEBUG</span>
+      <span class="footer-note">Raw mine-sim, per-board, manual servo, MQTT log</span>
+    </summary>
+    <div class="eng-grid">
+      <div class="eng-card">
+        <div class="eng-title">Mine-sim raw (operator should not see this)</div>
+        <div class="eng-kv"><span>cm</span><span id="eng-mine-cm">—</span></div>
+        <div class="eng-kv"><span>overhead</span><span id="eng-mine-overhead">—</span></div>
+        <div class="eng-kv"><span>debounce streak</span><span id="eng-mine-streak">0 / 5</span></div>
+        <div class="eng-kv"><span>last 10s</span><span id="eng-mine-trend" class="eng-trend">—</span></div>
+      </div>
+      <div class="eng-card">
+        <div class="eng-title">Per-board</div>
+        <table class="eng-table" id="eng-boards">
+          <thead><tr><th>Board</th><th>IP</th><th>RSSI</th><th>Heap</th><th>Uptime</th></tr></thead>
+          <tbody id="eng-boards-body"><tr><td colspan="5" class="eng-empty">(no data yet — commit 2 wires this up)</td></tr></tbody>
+        </table>
+      </div>
+      <div class="eng-card">
+        <div class="eng-title">Manual servo (raw, bypasses mission state)</div>
+        <input type="range" min="0" max="180" value="30" id="eng-servo-slider">
+        <span id="eng-servo-value">30°</span>
+        <div class="eng-kv"><span>open angle</span><span id="eng-servo-open">—</span></div>
+        <div class="eng-kv"><span>closed angle</span><span id="eng-servo-closed">—</span></div>
+      </div>
+      <div class="eng-card">
+        <div class="eng-title">MQTT</div>
+        <div class="eng-kv"><span>broker</span><span id="eng-mqtt-broker">(none — commit 2)</span></div>
+        <div class="eng-mqtt-log" id="eng-mqtt-log">no messages yet</div>
+      </div>
+    </div>
+  </details>
 
 </main>
 
-<!-- ── Confirmation Modal ─────────────────────────────────────────────── -->
+<!-- ── Confirm modal ─────────────────────────────────────────────────────── -->
 <div class="modal-overlay" id="modal-overlay">
   <div class="modal">
     <h3 id="modal-title">Confirm</h3>
     <p id="modal-message"></p>
     <div class="modal-btns">
-      <button class="btn" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-release" onclick="modalConfirm()">Confirm</button>
+      <button class="btn" id="btn-modal-cancel">Cancel</button>
+      <button class="btn btn-danger" id="btn-modal-confirm">Confirm</button>
     </div>
   </div>
 </div>
 
-<script>
-  window.CAM_URLS = { cam1: "{{ cam1_url }}", cam2: "{{ cam2_url }}" };
-</script>
 <script src="{{ static_v('app.js') }}"></script>
 </body>
 </html>

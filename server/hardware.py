@@ -38,7 +38,6 @@ def get_status():
             "simulation":        True,
             "timestamp":         _now(),
             "controller_online": True,
-            "uwb_connected":     True,
             "buzzer":            False,
             "led_green":         True,
             "led_yellow":        False,
@@ -74,28 +73,21 @@ def get_status():
 
 
 def get_sensors():
-    """Return latest UWB + ultrasonic sensor readings."""
+    """Return latest ultrasonic sensor readings (drone altitude + mine-sim raw).
+
+    These values are used for backwards compatibility while the new MQTT
+    data path is wired up in commit 2. The operator dashboard already runs
+    off its own mock generator and does not read from this endpoint.
+    """
     if config.SIMULATION_MODE:
         t = _t()
-        uwb   = round(1.0 + 0.6 * math.sin(t * 0.18),  3)
-        drone = round(45  + 6   * math.sin(t * 0.27),   1)
-        tgt   = round(42  + 5   * math.cos(t * 0.27),   1)
+        drone = round(45 + 6 * math.sin(t * 0.27), 1)
+        mine  = round(42 + 5 * math.cos(t * 0.27), 1)
         return {
             "timestamp":  _now(),
             "simulation": True,
-            "uwb": {
-                "distance_m": uwb,
-                "valid":      True,
-                "quality":    "simulated",
-            },
-            "drone_ultrasonic": {
-                "distance_cm": drone,
-                "valid":       True,
-            },
-            "target_ultrasonic": {
-                "distance_cm": tgt,
-                "valid":       True,
-            },
+            "drone_altitude":  {"distance_cm": drone, "valid": True},
+            "mine_proximity":  {"distance_cm": mine,  "valid": True},
         }
 
     try:
@@ -112,9 +104,8 @@ def get_sensors():
         return {
             "timestamp":  _now(),
             "simulation": False,
-            "uwb":                {"distance_m":  None, "valid": False},
-            "drone_ultrasonic":   {"distance_cm": None, "valid": False},
-            "target_ultrasonic":  {"distance_cm": None, "valid": False},
+            "drone_altitude":  {"distance_cm": None, "valid": False},
+            "mine_proximity":  {"distance_cm": None, "valid": False},
         }
 
 

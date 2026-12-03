@@ -18,11 +18,29 @@ HTTP_AUTH_PASSWORD = env("HTTP_AUTH_PASSWORD", default="admin")
 # Simulation mode — True = fake sensor data, no hardware needed
 SIMULATION_MODE = env.bool("SIMULATION_MODE", default=True)
 
-# Proximity label thresholds in meters
-NEAR_THRESHOLD_M  = float(env("NEAR_THRESHOLD_M",  default="0.5"))
-FAR_THRESHOLD_M   = float(env("FAR_THRESHOLD_M",   default="2.0"))
-STABILITY_THRESHOLD_M = float(env("STABILITY_THRESHOLD_M", default="0.05"))
-
 # Flask server binding
 HOST = env("HOST", default="127.0.0.1")
 PORT = int(env("PORT", default="5001"))
+
+# Mission tuning — read by the operator dashboard
+SAFE_ALT_MIN_CM  = int(env("SAFE_ALT_MIN_CM",  default="30"))
+SAFE_ALT_MAX_CM  = int(env("SAFE_ALT_MAX_CM",  default="80"))
+CLEAR_DUST_SECS  = int(env("CLEAR_DUST_SECS",  default="5"))
+GATE_OPEN_SECS   = int(env("GATE_OPEN_SECS",   default="2"))
+DETECT_STREAK    = int(env("DETECT_STREAK",    default="5"))
+DETECT_REQUIRE_THERMAL = env.bool("DETECT_REQUIRE_THERMAL", default=False)
+GATE_ANGLE_OPEN   = int(env("GATE_ANGLE_OPEN",   default="120"))
+GATE_ANGLE_CLOSED = int(env("GATE_ANGLE_CLOSED", default="30"))
+
+# MQTT broker — Mosquitto in infra/docker-compose.yml by default
+MQTT_HOST = env("MQTT_HOST", default="127.0.0.1")
+MQTT_PORT = int(env("MQTT_PORT", default="1883"))
+MQTT_ENABLED = env.bool("MQTT_ENABLED", default=True)
+
+# Where mission snapshots (one JPEG per state transition) are saved
+import os as _os
+SNAPSHOT_DIR = env("SNAPSHOT_DIR", default=_os.path.join(_os.path.dirname(__file__), "snapshots"))
+_os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+
+# Mission log persistence (JSON file next to snapshots)
+MISSION_LOG_PATH = env("MISSION_LOG_PATH", default=_os.path.join(SNAPSHOT_DIR, "mission_log.json"))
