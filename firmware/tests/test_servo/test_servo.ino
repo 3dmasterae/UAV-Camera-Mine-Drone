@@ -1,7 +1,10 @@
 // ============================================================================
 // TEST: Servo on GPIO 13 (ESP32 DevKit — node1)
 // ----------------------------------------------------------------------------
-// Purpose: confirm the servo moves end-to-end, then accept angles over Serial.
+// Purpose: standalone bench test — the servo cycles through the real
+//          gate positions forever, with no PC / Serial input required.
+//          Power the board from USB-OTG, a power bank, or any 5 V source
+//          and watch the horn move on the breadboard.
 //
 // Library: "ESP32Servo" (Library Manager, by Kevin Harrington)
 //
@@ -10,79 +13,57 @@
 //   Servo VCC     -> 5V EXTERNAL (NOT the ESP32 5V pin — servos pull 500+ mA)
 //   Servo GND     -> common ground with ESP32 GND
 //
-// Behaviour:
-//   On boot: sweep 0 -> 180 -> 0 once (so you can hear/see it's alive)
-//   After:   type "90" + Enter into Serial Monitor (115200) to set angle
-//            typing "180" or "0" also works; "sweep" repeats the boot sweep
-//            clamps to 0..180
+// Cycle (repeats forever):
+//   0° -> 30° -> 90° -> 120° -> 180° -> 120° -> 90° -> 30° -> 0°
+//   with an 800 ms hold at each position.
+//   The two middle ones (30° and 120°) are the real CLOSED and OPEN gate
+//   angles the Phase 2 firmware uses — this test proves the servo can
+//   reliably reach and hold both.
 //
-// Serial: 115200 baud
+// Serial (optional, only useful when a PC is connected):
+//   115200 baud — prints each position it moves to, so you can confirm
+//   timing with a Serial Monitor if you want. Not required for operation.
 // ============================================================================
 
 #include <ESP32Servo.h>
 
-#define SERVO_PIN 13
-#define SERVO_MIN_US 500     // SG90 rough endpoints
-#define SERVO_MAX_US 2400
+#define SERVO_PIN      13
+#define SERVO_MIN_US   500     // SG90 rough endpoints
+#define SERVO_MAX_US   2400
+
+#define HOLD_MS        800     // how long to hold each position
 
 Servo servo;
-String rxBuf;
 
-static void sweepOnce() {
-  Serial.println(F("  sweep 0 -> 180"));
-  for (int a = 0; a <= 180; a += 5) {
-    servo.write(a);
-    delay(20);
-  }
-  Serial.println(F("  sweep 180 -> 0"));
-  for (int a = 180; a >= 0; a -= 5) {
-    servo.write(a);
-    delay(20);
-  }
-}
-
-static void setAngle(int angle) {
-  if (angle < 0)   angle = 0;
-  if (angle > 180) angle = 180;
-  servo.write(angle);
-  Serial.printf("  -> angle %d\n", angle);
-}
+static const int POSITIONS[] = { 0, 30, 90, 120, 180, 120, 90, 30, 0 };
+static const size_t POSITIONS_LEN = sizeof(POSITIONS) / sizeof(int);
 
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(300);
 
   Serial.println();
   Serial.println(F("=============================================="));
-  Serial.println(F("  SERVO test — GPIO 13"));
-  Serial.println(F("  type an angle 0..180 + Enter, or 'sweep'"));
+  Serial.println(F("  SERVO auto-cycle test — GPIO 13"));
+  Serial.println(F("  0 -> 30 -> 90 -> 120 -> 180 -> 120 -> 90 -> 30 -> 0"));
+  Serial.println(F("  (30 = closed gate, 120 = open gate)"));
   Serial.println(F("=============================================="));
 
   ESP32PWM::allocateTimer(0);
   servo.setPeriodHertz(50);
   servo.attach(SERVO_PIN, SERVO_MIN_US, SERVO_MAX_US);
 
-  sweepOnce();
-  servo.write(90);
-  Serial.println(F("  RESULT: PASS if the horn moved end-to-end during the sweep"));
+  // Start at 0° so the first step has somewhere to move from
+  servo.write(0);
+  delay(500);
 }
 
 void loop() {
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') {
-      rxBuf.trim();
-      if (rxBuf.length() == 0) continue;
-      if (rxBuf.equalsIgnoreCase("sweep")) {
-        sweepOnce();
-        servo.write(90);
-      } else {
-        int a = rxBuf.toInt();
-        setAngle(a);
-      }
-      rxBuf = "";
-    } else {
-      rxBuf += c;
-    }
+  for (size_t i = 0; i < POSITIONS_LEN; i++) {
+    int angle = POSITIONS[i];
+    servo.write(angle);
+    Serial.printf("  -> %3d deg\n", angle);
+    delay(HOLD_MS);
   }
+  // loop() re-enters automatically — the cycle repeats forever
 }

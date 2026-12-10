@@ -8,6 +8,53 @@
 //   * Servo on GPIO 13 (gate)              -> drone/gate/state  (echoes drone/gate/set)
 //   * Relay on GPIO 26 (dust-clearing fan) -> drone/fan/state   (echoes drone/fan/set)
 //
+// ----------------------------------------------------------------------------
+// WIRING
+// ----------------------------------------------------------------------------
+//
+//   Power rails (REQUIRED):
+//     * ESP32 USB-5V OR a separate 5V BEC
+//     * A common GND rail that ties:
+//         - ESP32 GND
+//         - 5V external supply GND (servo + fan)
+//         - MLX90640 GND
+//         - HC-SR04 GND
+//       Shared ground is NOT optional — the servo and fan draw enough
+//       current to brown out an ESP32 if their returns aren't tied.
+//
+//   MLX90640 thermal camera  (I2C, addr 0x33, 3.3 V logic)
+//     VIN  --- 3.3V        (breakout has a regulator; 5V in is fine, logic is 3.3 V)
+//     GND  --- GND
+//     SDA  --- GPIO 21
+//     SCL  --- GPIO 22
+//     (pull-ups usually on the breakout; if not, 4.7k to 3.3 V on SDA + SCL)
+//
+//   HC-SR04 ultrasonic  (downward distance = drone altitude, 5 V sensor)
+//     VCC  --- 5V
+//     GND  --- GND
+//     TRIG --- GPIO 5                 (3.3 V out is enough for the 5 V TRIG input)
+//     ECHO --- 1 kΩ --+-- GPIO 18     (MANDATORY divider — ECHO is 5 V!)
+//                     |
+//                     +-- 2 kΩ --- GND
+//
+//   Servo (gate, SG90 / MG90-class)
+//     signal --- GPIO 13
+//     VCC    --- 5V EXTERNAL supply   (NOT the ESP32 5V pin — servos pull 500+ mA)
+//     GND    --- common GND rail
+//
+//   Relay module  (dust-clearing fan — ACTIVE-LOW on most breakouts)
+//     IN   --- GPIO 26
+//     VCC  --- 5V (usually from ESP32 5V pin is fine for the coil — relay draws <80 mA)
+//     GND  --- common GND rail
+//     COM  --- fan +
+//     NO   --- 5V external supply +   (pick NO so the fan is OFF at rest)
+//     fan - --- 5V external supply -  (which is the common GND rail)
+//     -> if the fan runs when you expect it OFF, flip RELAY_ACTIVE_LOW below.
+//
+//   Avoid as outputs: GPIO 0, 2, 12, 15 (boot straps) and 34..39 (input-only).
+//   None of the pins above collide with those.
+//
+// ----------------------------------------------------------------------------
 // Safety:
 //   * NO auto-fan rule. Fan runs ONLY on explicit drone/fan/set or local STOP.
 //   * Failsafe: if the MQTT or WiFi connection is lost for FAILSAFE_MS,
