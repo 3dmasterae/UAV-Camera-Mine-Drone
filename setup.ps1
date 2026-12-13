@@ -19,20 +19,58 @@ function Write-Step($msg)  { Write-Host ""; Write-Host "==> $msg" -ForegroundCol
 function Write-Ok($msg)    { Write-Host "    [OK] $msg"    -ForegroundColor Green }
 function Write-Warn($msg)  { Write-Host "    [WARN] $msg"  -ForegroundColor Yellow }
 function Write-Err($msg)   { Write-Host "    [ERR] $msg"   -ForegroundColor Red }
-function Need-Cmd($cmd, $install_hint) {
-    if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
-        Write-Err "$cmd not found in PATH."
-        Write-Host "    Install it first: $install_hint"
+
+function Refresh-Path {
+    # Pull the latest Machine + User PATH into this session so commands
+    # that winget just installed become visible without a reboot.
+    $m = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $u = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = "$m;$u"
+}
+
+function Ensure-Cmd {
+    param(
+        [string]$Cmd,              # command name to check (e.g. 'python')
+        [string]$WingetId,         # winget package id to install
+        [string]$Fallback          # manual-install URL if winget not usable
+    )
+    if (Get-Command $Cmd -ErrorAction SilentlyContinue) { return $true }
+
+    Write-Host "    $Cmd not found."
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host "    Installing $WingetId via winget (this may take a few minutes)..."
+        try {
+            winget install --id $WingetId --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
+        } catch {
+            Write-Err "winget install $WingetId failed: $_"
+            Write-Host "    Install manually: $Fallback"
+            exit 1
+        }
+        Refresh-Path
+        if (Get-Command $Cmd -ErrorAction SilentlyContinue) {
+            Write-Ok "$Cmd installed"
+            return $true
+        }
+        Write-Err "winget reported success but $Cmd still not on PATH."
+        Write-Host "    Close this PowerShell window, open a new one, cd back here, and re-run .\setup.ps1"
         exit 1
     }
+    Write-Err "$Cmd not installed and winget is not available on this system."
+    Write-Host "    Install manually: $Fallback"
+    Write-Host "    Then re-run .\setup.ps1"
+    exit 1
 }
 
 # --------------------------------------------------------------------------
-Write-Step "1/7 Checking prerequisites"
-Need-Cmd 'python' 'https://www.python.org/downloads/  (install 3.11 or 3.12)'
-Need-Cmd 'node'   'https://nodejs.org/  (LTS)'
-Need-Cmd 'npm'    'bundled with Node.js'
-Need-Cmd 'git'    'https://git-scm.com/downloads'
+Write-Step "1/7 Checking prerequisites (auto-installing anything missing via winget)"
+
+Ensure-Cmd 'git'    'Git.Git'                 'https://git-scm.com/downloads'
+Ensure-Cmd 'python' 'Python.Python.3.12'      'https://www.python.org/downloads/'
+Ensure-Cmd 'node'   'OpenJS.NodeJS.LTS'       'https://nodejs.org/'
+if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+    Write-Err "npm not found even though Node is installed — close this window, open a new PowerShell, and re-run setup.ps1."
+    exit 1
+}
 
 $pyver = (python --version 2>&1).ToString()
 if ($pyver -notmatch '3\.(11|12)\.') {

@@ -6,21 +6,25 @@ Full installation from a fresh machine. Takes ~30 minutes if you have the hardwa
 
 ## 1. Prerequisites
 
-Install these once:
+`setup.ps1` **auto-installs** Git, Python 3.12, and Node.js LTS via `winget` (built into Windows 10/11). You only need to install Arduino IDE yourself.
 
-| Tool | Version | Why |
-|---|---|---|
-| [Git](https://git-scm.com/) | any recent | clone the repo |
-| [Python](https://www.python.org/downloads/) | **3.11 or 3.12** | Flask server + MQTT broker |
-| [Node.js](https://nodejs.org/) + `pm2` | LTS | process manager (`npm i -g pm2`) |
-| [Arduino IDE 2.x](https://www.arduino.cc/en/software) | latest | flash the three ESP32 boards |
+| Tool | Version | Auto-installed? | Why |
+|---|---|---|---|
+| [Git](https://git-scm.com/) | any recent | ✅ yes | clone the repo |
+| [Python](https://www.python.org/downloads/) | **3.11 or 3.12** | ✅ yes | Flask server + MQTT broker |
+| [Node.js](https://nodejs.org/) + `pm2` | LTS | ✅ yes | process manager |
+| [Arduino IDE 2.x](https://www.arduino.cc/en/software) | latest | ❌ **install this yourself** | flash the three ESP32 boards |
 
-Verify:
+If `winget` isn't available (older Windows / Server), install the auto tools manually from the links above and re-run `setup.ps1`.
+
+Verify after setup runs:
 ```powershell
 python --version      # 3.11.x or 3.12.x
 node --version        # v18+ or v20+
 pm2 --version         # 5.x+
 ```
+
+> **If the script says "close this window and open a new PowerShell"** — do that. Newly-installed tools need a fresh shell for Windows to pick up the updated PATH. Then just re-run `.\setup.ps1`.
 
 ---
 
