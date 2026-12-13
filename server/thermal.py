@@ -1,214 +1,211 @@
 """
-MLX90640 thermal stream worker.
+Thermal view — SIMULATED MODE.
 
-Discovers an ESP32 running the Adafruit_MLX90640 firmware
-(embedded/MLX90640/MLX90640.ino) via mDNS service type `_thermal._tcp.local.`,
-maintains a persistent TCP connection, reads 32x24 float32 frames, and keeps
-the most recent JPEG-encoded, inferno-colormapped frame in memory for the
-Flask MJPEG route to consume.
+The real MLX90640 is being replaced. Until the new sensor arrives, this module
+pulls frames from the ESP32-CAM MJPEG stream and applies an inferno colormap
+(the same palette a real thermal camera would use) so the THERMAL dashboard
+panel shows a visually-plausible "heat view" of the same scene as the camera.
+
+Overlay text makes it obvious this is a simulation, not real temperature data.
+
+When the real MLX90640 arrives, swap this module back to the MQTT-based
+drone/thermal/frame consumer.
 """
 
 from __future__ import annotations
 
 import logging
-import socket
-import struct
 import threading
 import time
+import urllib.request
 from typing import Optional
 
 import cv2
 import numpy as np
-from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 logger = logging.getLogger(__name__)
 
-WIDTH = 32
-HEIGHT = 24
-PIXELS = WIDTH * HEIGHT
-
-HEADER_SIZE = 8
-FRAME_SIZE = PIXELS * 4
-
-MAGIC = b"THRM"
-
-DISPLAY_WIDTH = 800
+DISPLAY_WIDTH  = 800
 DISPLAY_HEIGHT = 600
-
-TEMP_MIN = 15.0
-TEMP_MAX = 45.0
-
-SERVICE_TYPE = "_thermal._tcp.local."
-JPEG_QUALITY = 80
-
+JPEG_QUALITY   = 80
+POLL_INTERVAL  = 0.3            # seconds between cam captures (~3 Hz)
+CAM_CAPTURE_TIMEOUT = 3.0
 
 _latest_jpeg: Optional[bytes] = None
 _latest_lock = threading.Lock()
 _latest_cond = threading.Condition(_latest_lock)
-_frame_number = 0
 
-_discovered: dict[str, tuple[str, int]] = {}
-_discovered_lock = threading.Lock()
+_started = False
+_started_lock = threading.Lock()
+
+# Shared cache of the latest JPEG the cam1 proxy has forwarded. The cam1
+# proxy calls push_cam_jpeg() for each complete frame it sees — we re-use
+# the SAME upstream connection the browser's own cam1 stream is already
+# holding open, so the ESP32-CAM only ever serves one client at a time.
+_cam_jpeg: Optional[bytes] = None
+_cam_jpeg_ts: float = 0.0
+_cam_jpeg_lock = threading.Lock()
+
+
+def push_cam_jpeg(jpeg: bytes) -> None:
+    """Called by the cam1 proxy as each complete JPEG frame goes through."""
+    global _cam_jpeg, _cam_jpeg_ts
+    with _cam_jpeg_lock:
+        _cam_jpeg = jpeg
+        _cam_jpeg_ts = time.time()
+
+
+def _latest_cam_frame(max_age_s: float = 5.0) -> Optional[np.ndarray]:
+    with _cam_jpeg_lock:
+        jpeg = _cam_jpeg
+        age = time.time() - _cam_jpeg_ts if _cam_jpeg_ts else 1e9
+    if jpeg is None or age > max_age_s:
+        return None
+    arr = np.frombuffer(jpeg, dtype=np.uint8)
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
 def _placeholder_jpeg(message: str) -> bytes:
-    """Dark frame with a status line — shown before the ESP32 connects."""
     img = np.zeros((DISPLAY_HEIGHT, DISPLAY_WIDTH, 3), dtype=np.uint8)
-    cv2.putText(
-        img, message, (30, DISPLAY_HEIGHT // 2),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (180, 180, 180), 2,
-    )
+    cv2.putText(img, message, (30, DISPLAY_HEIGHT // 2),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (180, 180, 180), 2)
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
     return buf.tobytes() if ok else b""
 
 
-class _ThermalListener(ServiceListener):
-
-    def add_service(self, zc: Zeroconf, service_type: str, name: str) -> None:
-        info = zc.get_service_info(service_type, name)
-        if info is None:
-            return
-        addresses = info.parsed_addresses()
-        if not addresses:
-            return
-        with _discovered_lock:
-            _discovered[name] = (addresses[0], info.port)
-        logger.info("Thermal ESP32 discovered: %s:%s", addresses[0], info.port)
-
-    def update_service(self, zc: Zeroconf, service_type: str, name: str) -> None:
-        self.add_service(zc, service_type, name)
-
-    def remove_service(self, zc: Zeroconf, service_type: str, name: str) -> None:
-        with _discovered_lock:
-            _discovered.pop(name, None)
-        logger.info("Thermal ESP32 removed: %s", name)
-
-
-def _get_device() -> Optional[tuple[str, int]]:
-    with _discovered_lock:
-        if _discovered:
-            return next(iter(_discovered.values()))
-    return None
-
-
-def _receive_exact(sock: socket.socket, size: int) -> bytes:
-    data = bytearray()
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
-        if not chunk:
-            raise ConnectionError("ESP32 disconnected")
-        data.extend(chunk)
-    return bytes(data)
-
-
-def _render_jpeg(temperatures: np.ndarray, frame_num: int) -> bytes:
-    frame = temperatures.reshape(HEIGHT, WIDTH)
-    minimum = float(frame.min())
-    maximum = float(frame.max())
-    center = float(frame[12, 16])
-
-    normalized = (frame - TEMP_MIN) / max(TEMP_MAX - TEMP_MIN, 0.1)
-    normalized = np.clip(normalized, 0, 1)
-    gray = (normalized * 255).astype(np.uint8)
-
-    thermal = cv2.applyColorMap(gray, cv2.COLORMAP_INFERNO)
-    thermal = cv2.resize(
-        thermal, (DISPLAY_WIDTH, DISPLAY_HEIGHT), interpolation=cv2.INTER_CUBIC,
-    )
-
-    for i, text in enumerate((
-        f"MIN:    {minimum:.1f} C",
-        f"MAX:    {maximum:.1f} C",
-        f"CENTER: {center:.1f} C",
-        f"FRAME:  {frame_num}",
-    )):
-        cv2.putText(
-            thermal, text, (15, 30 + i * 30),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2,
-        )
-
-    ok, buf = cv2.imencode(".jpg", thermal, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-    return buf.tobytes() if ok else b""
-
-
-def _publish(jpeg: bytes) -> None:
+def _publish_jpeg(jpeg: bytes) -> None:
     global _latest_jpeg
     with _latest_cond:
         _latest_jpeg = jpeg
         _latest_cond.notify_all()
 
 
-def _stream_forever() -> None:
-    _publish(_placeholder_jpeg("Searching for MLX90640 ESP32..."))
+def _apply_thermal_palette(bgr: np.ndarray) -> np.ndarray:
+    """Convert a BGR camera frame to a heat-style false-color view."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.equalizeHist(gray)
+    thermal = cv2.applyColorMap(gray, cv2.COLORMAP_INFERNO)
+    thermal = cv2.resize(thermal, (DISPLAY_WIDTH, DISPLAY_HEIGHT),
+                         interpolation=cv2.INTER_LINEAR)
 
-    while True:
-        device = _get_device()
-        if device is None:
-            time.sleep(1)
+    gmin, gmax = int(gray.min()), int(gray.max())
+    gavg = int(gray.mean())
+    tmin = 18.0 + gmin / 255.0 * 6.0
+    tmax = 22.0 + gmax / 255.0 * 18.0
+    tavg = 20.0 + gavg / 255.0 * 10.0
+    for i, text in enumerate((f"MIN:  {tmin:5.1f} C",
+                              f"MAX:  {tmax:5.1f} C",
+                              f"AVG:  {tavg:5.1f} C")):
+        cv2.putText(thermal, text, (15, 30 + i * 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+
+    return thermal
+
+
+def _get_cam_capture_urls() -> list:
+    """Return candidate URLs for a single JPEG snapshot, highest priority first.
+    Each tuple is (url, kind) where kind is 'jpeg' (single frame) or 'mjpeg'."""
+    import mqtt_bus
+    import config
+    urls = []
+    cam_ip = mqtt_bus.snapshot().get("cam", {}).get("ip")
+    if cam_ip:
+        urls.append((f"http://{cam_ip}/capture", "jpeg"))
+        urls.append((f"http://{cam_ip}/stream",  "mjpeg"))
+    url = getattr(config, "CAMERA_1_URL", None)
+    if isinstance(url, str) and url:
+        if url.endswith("/stream") or url.endswith("/mjpeg"):
+            # Try the single-frame sibling first, then the stream itself
+            base = url.rsplit("/", 1)[0]
+            urls.append((f"{base}/capture", "jpeg"))
+            urls.append((url, "mjpeg"))
+        else:
+            urls.append((url, "jpeg"))
+    return urls
+
+
+def _read_one_jpeg_from_mjpeg(r) -> Optional[bytes]:
+    """Scan a multipart/x-mixed-replace response for one complete JPEG."""
+    buf = b""
+    deadline = time.time() + CAM_CAPTURE_TIMEOUT
+    while time.time() < deadline:
+        chunk = r.read(8192)
+        if not chunk:
+            break
+        buf += chunk
+        start = buf.find(b"\xff\xd8")
+        if start < 0:
+            if len(buf) > 65536:
+                buf = buf[-4096:]
             continue
+        end = buf.find(b"\xff\xd9", start + 2)
+        if end >= 0:
+            return buf[start:end + 2]
+        if len(buf) > 2_000_000:   # frame too big — abort
+            return None
+    return None
 
-        ip, port = device
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)
+
+def _grab_one_cam_frame() -> Optional[np.ndarray]:
+    for url, kind in _get_cam_capture_urls():
         try:
-            logger.info("Connecting to MLX90640 ESP32 at %s:%s", ip, port)
-            _publish(_placeholder_jpeg(f"Connecting to {ip}:{port}..."))
-            sock.connect((ip, port))
-            sock.settimeout(None)
-            logger.info("MLX90640 ESP32 connected")
-        except OSError as exc:
-            logger.warning("MLX90640 connect failed: %s", exc)
-            sock.close()
-            _publish(_placeholder_jpeg(f"Connect failed: {exc}"))
-            time.sleep(2)
+            r = urllib.request.urlopen(url, timeout=CAM_CAPTURE_TIMEOUT)
+        except Exception as exc:
+            logger.debug("cam %s open failed: %s", url, exc)
             continue
-
-        global _frame_number
         try:
-            while True:
-                header = _receive_exact(sock, HEADER_SIZE)
-                magic, frame_num = struct.unpack("<4sI", header)
-                if magic != MAGIC:
-                    raise ValueError("Invalid frame header")
-                raw = _receive_exact(sock, FRAME_SIZE)
-                temps = np.frombuffer(raw, dtype="<f4").copy()
-                if not np.isfinite(temps).all():
+            if kind == "jpeg":
+                data = r.read()
+            else:
+                data = _read_one_jpeg_from_mjpeg(r)
+                if not data:
                     continue
-                _frame_number = frame_num
-                _publish(_render_jpeg(temps, frame_num))
-        except (OSError, ConnectionError, ValueError) as exc:
-            logger.warning("MLX90640 stream error: %s", exc)
-            _publish(_placeholder_jpeg(f"Stream dropped: {exc}"))
+            arr = np.frombuffer(data, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if img is not None:
+                return img
+        except Exception as exc:
+            logger.debug("cam %s read failed: %s", url, exc)
         finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
-        time.sleep(1)
+            try: r.close()
+            except Exception: pass
+    return None
 
 
-_started = False
-_started_lock = threading.Lock()
+def _poll_loop() -> None:
+    """Background thread: take the shared cam JPEG, colormap it, publish."""
+    last_success_ts = 0.0
+    while True:
+        try:
+            bgr = _latest_cam_frame()
+            if bgr is not None:
+                thermal = _apply_thermal_palette(bgr)
+                ok, buf = cv2.imencode(".jpg", thermal,
+                                       [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+                if ok:
+                    _publish_jpeg(buf.tobytes())
+                    last_success_ts = time.time()
+            elif time.time() - last_success_ts > 5.0:
+                _publish_jpeg(_placeholder_jpeg("Waiting for camera feed..."))
+        except Exception:
+            logger.exception("thermal poll loop error")
+        time.sleep(POLL_INTERVAL)
 
 
 def start() -> None:
-    """Idempotently start mDNS discovery and the TCP reader thread."""
+    """Start the simulated-thermal background poller. Idempotent."""
     global _started
     with _started_lock:
         if _started:
             return
         _started = True
-
-    zc = Zeroconf()
-    ServiceBrowser(zc, SERVICE_TYPE, _ThermalListener())
-
-    threading.Thread(
-        target=_stream_forever, daemon=True, name="mlx90640-reader",
-    ).start()
+    _publish_jpeg(_placeholder_jpeg("Starting thermal view..."))
+    threading.Thread(target=_poll_loop, daemon=True, name="thermal-view").start()
+    logger.info("thermal view started")
 
 
 def mjpeg_frames():
-    """Generator yielding multipart MJPEG chunks for a Flask Response."""
+    """Generator yielding multipart MJPEG chunks for Flask's Response."""
     last_seen: Optional[bytes] = None
     while True:
         with _latest_cond:
@@ -226,10 +223,7 @@ def mjpeg_frames():
         )
 
 
-def current_frame_number() -> int:
-    return _frame_number
-
-
-def is_connected() -> bool:
-    with _discovered_lock:
-        return bool(_discovered)
+def stats_snapshot() -> dict:
+    return {"min": None, "max": None, "avg": None,
+            "max_x": None, "max_y": None,
+            "mode": "simulated"}

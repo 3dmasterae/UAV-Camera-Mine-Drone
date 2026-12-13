@@ -49,14 +49,20 @@ def _detect_lan_ip() -> Optional[str]:
         return None
 
 
+# Fixed project hostname advertised via mDNS. Deliberately NOT the OS's
+# socket.gethostname() — that exposes the laptop user's Windows account name
+# ("amralbarr", etc.) to every device on the LAN. Using a neutral project
+# name keeps personal info off the wire.
+SERVER_HOSTNAME = "uav-server"
+
+
 def _info(service_type: str, name: str, port: int, ip: str) -> ServiceInfo:
-    hostname = socket.gethostname()
     return ServiceInfo(
         type_=service_type,
         name=f"{name}.{service_type}",
         addresses=[socket.inet_aton(ip)],
         port=port,
-        server=f"{hostname}.local.",
+        server=f"{SERVER_HOSTNAME}.local.",
         properties={
             "project": "uav-demining-drone",
             "role":    name,

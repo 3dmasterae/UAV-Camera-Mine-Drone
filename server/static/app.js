@@ -28,27 +28,35 @@ function fmtClock(d) {
 }
 function nowIso() { return new Date().toISOString(); }
 
-// ── Camera onload/onerror (preserves earlier race fix) ────────────────────
+// ── Camera onload/onerror — three independent feeds ─────────────────────
+// Each feed (cam1, cam2, thermal) has its own <img>, its own overlay with a
+// Reconnect button, its own top-bar dot, and its own auto-retry counter.
 
-const camState   = { camera: 'loading', thermal: 'loading' };
-const camRetries = { camera: 0, thermal: 0 };
+const FEEDS = {
+  cam1:    { imgId: 'cam1-feed',    overlayId: 'cam1-overlay',    dotId: 'dot-cam1',    hdrDotId: 'dot-cam1-hdr',    urlKey: 'camera_url'  },
+  thermal: { imgId: 'thermal-feed', overlayId: 'thermal-overlay', dotId: 'dot-thermal', hdrDotId: 'dot-thermal-hdr', urlKey: 'thermal_url' },
+};
+const camState   = { cam1: 'loading', thermal: 'loading' };
+const camRetries = { cam1: 0, thermal: 0 };
 const CAM_MAX_AUTO = 5;
 const CAM_RETRY_MS = 2000;
 const _camResetting = new Set();
 
-function _applyCamDot(id, state) {
-  // 'camera' drives the top-bar DRONE dot, 'thermal' only affects itself.
+function _applyFeedState(id, state) {
   camState[id] = state;
-  if (id === 'camera') setDot('dot-camera', state === 'online' ? 'on' : state === 'loading' ? '' : 'off');
+  const spec = FEEDS[id]; if (!spec) return;
+  const cls = state === 'online' ? 'on' : state === 'loading' ? '' : 'off';
+  setDot(spec.dotId,    cls);
+  setDot(spec.hdrDotId, cls);
+  const overlay = el(spec.overlayId);
+  if (overlay) overlay.classList.toggle('hidden', state === 'online');
 }
 
 window.camOnline = function (id) {
+  if (!FEEDS[id]) return;
   camRetries[id] = 0;
   _camResetting.delete(id);
-  _applyCamDot(id, 'online');
-  // Both feeds live in the same viewport — hide the overlay on any success.
-  const overlay = el('drone-view-overlay');
-  if (overlay) overlay.classList.add('hidden');
+  _applyFeedState(id, 'online');
 };
 if (window._pendingCam) {
   Object.entries(window._pendingCam).forEach(([id, ev]) => {
@@ -57,23 +65,25 @@ if (window._pendingCam) {
   delete window._pendingCam;
 }
 window.camError = function (id) {
+  if (!FEEDS[id]) return;
   if (_camResetting.has(id)) return;
   camRetries[id] = (camRetries[id] || 0) + 1;
-  _applyCamDot(id, 'error');
+  _applyFeedState(id, 'error');
   if (camRetries[id] <= CAM_MAX_AUTO) {
-    const jitter = id === 'camera' ? 0 : 1200 + Math.random() * 800;
+    // Stagger per feed so they don't all hammer the network at once.
+    const order = { cam1: 0, cam2: 1, thermal: 2 }[id] ?? 0;
+    const jitter = order * 600 + Math.random() * 400;
     setTimeout(() => window.reconnectCam(id), CAM_RETRY_MS + jitter);
   }
 };
 window.reconnectCam = function (id) {
-  const feed = id === 'camera' ? el('camera-feed') : el('thermal-feed');
-  if (!feed) return;
-  const url = id === 'camera' ? CFG.camera_url : CFG.thermal_url;
+  const spec = FEEDS[id]; if (!spec) return;
+  const feed = el(spec.imgId); if (!feed) return;
   _camResetting.add(id);
   feed.src = '';
   setTimeout(() => {
     _camResetting.delete(id);
-    feed.src = url;
+    feed.src = CFG[spec.urlKey];
   }, 400);
 };
 
@@ -95,29 +105,7 @@ window.exitCamFullscreen = function () {
   if (document.fullscreenElement) document.exitFullscreen();
 };
 
-// ── View mode switch (camera / thermal / overlay) ──────────────────────────
-
-(function initViewMode() {
-  const vp = el('drone-view-viewport');
-  const opacityWrap = document.querySelector('.overlay-opacity-wrap');
-  const opacityInput = el('thermal-opacity');
-
-  document.querySelectorAll('#view-mode-switch .view-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const mode = btn.dataset.mode;
-      document.querySelectorAll('#view-mode-switch .view-btn').forEach(b => b.classList.toggle('active', b === btn));
-      vp.dataset.mode = mode;
-      if (opacityWrap) opacityWrap.style.display = mode === 'overlay' ? 'block' : 'none';
-    });
-  });
-  if (opacityInput) {
-    opacityInput.addEventListener('input', () => {
-      el('thermal-feed').style.opacity = String(opacityInput.value / 100);
-    });
-    el('thermal-feed').style.opacity = String(opacityInput.value / 100);
-  }
-  if (opacityWrap) opacityWrap.style.display = 'none';
-})();
+// (View-mode switcher removed — cameras now live in three independent panels.)
 
 // ── Mission state machine ──────────────────────────────────────────────────
 
@@ -146,19 +134,19 @@ function setMissionState(newState, note) {
   const badge = el('mission-state-badge');
   badge.textContent      = STATE_LABEL[newState];
   badge.dataset.state    = newState;
-  // Alert banner only in MINE_DETECTED
+  // Alert banner + continuous alarm only in MINE_DETECTED
   const alert = el('mission-alert');
   if (newState === 'MINE_DETECTED') {
     alert.hidden = false;
-    el('alert-alt').textContent     = mission.altCm?.toFixed(0)      ?? '—';
-    el('alert-thermal').textContent = mission.thermalMax?.toFixed(1) ?? '—';
-    if (!mission.alertMuted) beep();
+    startAlarm();
   } else {
     alert.hidden = true;
+    stopAlarm();
   }
-  // Pulsing red border on the camera viewport while DETECTED
-  const vp = el('drone-view-viewport');
-  vp.classList.toggle('alert-pulse', newState === 'MINE_DETECTED');
+  // Pulsing red border on every camera viewport while DETECTED
+  document.querySelectorAll('.feed-panel .camera-viewport').forEach(vp => {
+    vp.classList.toggle('alert-pulse', newState === 'MINE_DETECTED');
+  });
   // Re-evaluate button enablement
   updateActionEnable();
   // Log the transition
@@ -175,7 +163,12 @@ function updateActionEnable() {
     const states = enable.split(',').map(s => s.trim());
     const ok = states.includes('*') || states.includes(mission.state);
     card.classList.toggle('action-disabled', !ok);
-    card.querySelectorAll('button, input').forEach(b => { b.disabled = !ok; });
+    // Any element marked data-always-enabled stays live regardless of mission
+    // state — used for the manual fan/gate overrides that MUST always work.
+    card.querySelectorAll('button, input').forEach(b => {
+      const inAlwaysBlock = b.closest('[data-always-enabled="true"]');
+      b.disabled = !ok && !inAlwaysBlock;
+    });
   });
 }
 
@@ -303,28 +296,146 @@ function setAltitude(cm) {
   }
 }
 
-// ── Alert sound (WebAudio beep — no asset) ────────────────────────────────
+// ── Alert sound (WebAudio, looping while MINE_DETECTED) ───────────────────
+
+// Safety-critical default: every fresh page load starts UNMUTED so a mine
+// detection is always audible. Operators can still mute mid-session via the
+// 🔊 button in the alert banner, but the mute does NOT persist across
+// reloads — an earlier "I'll silence it for a minute" click can't leave the
+// next operator deaf to an alarm. If a long-running silence is ever needed,
+// use the operating system mute instead.
+localStorage.removeItem('alertMuted');
+mission.alertMuted = false;
+console.log('[alarm] starting state: muted =', mission.alertMuted, '(fresh session = unmuted)');
 
 let audioCtx = null;
-function beep() {
-  if (mission.alertMuted) return;
+let alarmTimer = null;      // setInterval id — null when alarm is not playing
+let alarmChain = null;      // {osc, gain} currently sounding, so we can hard-stop
+
+function _ensureAudio() {
   try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    const t0 = audioCtx.currentTime;
-    for (let i = 0; i < 3; i++) {
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.frequency.value = 880;
-      osc.type = 'square';
-      gain.gain.setValueAtTime(0.0001, t0 + i * 0.28);
-      gain.gain.exponentialRampToValueAtTime(0.25, t0 + i * 0.28 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.28 + 0.22);
-      osc.connect(gain).connect(audioCtx.destination);
-      osc.start(t0 + i * 0.28);
-      osc.stop(t0 + i * 0.28 + 0.24);
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     }
-  } catch (e) { /* ignore — browser may block until a user gesture */ }
+    // Chrome suspends the context until a user gesture; resume() is async,
+    // so we fire it and return true anyway — if the context is still
+    // suspended, the schedule will simply be silent and the next real
+    // user click will unlock it. Returning false here (as before) was
+    // preventing the alarm from EVER starting for Chrome's first alert.
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    return true;
+  } catch (e) {
+    console.warn('[alarm] audio context init failed:', e);
+    return false;
+  }
 }
+
+function _playOneBeepPattern() {
+  if (!audioCtx) return;
+  const t0 = audioCtx.currentTime;
+  // Two-tone chirp: 880 Hz + 660 Hz, each 150 ms, 80 ms gap
+  [[880, 0.00], [660, 0.23]].forEach(([freq, offset]) => {
+    const osc  = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'square';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, t0 + offset);
+    gain.gain.exponentialRampToValueAtTime(0.25, t0 + offset + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + offset + 0.17);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t0 + offset);
+    osc.stop (t0 + offset + 0.19);
+    alarmChain = { osc, gain };
+  });
+}
+
+async function startAlarm() {
+  if (mission.alertMuted) { console.log('[alarm] skipped: muted'); return; }
+  if (alarmTimer != null) { console.log('[alarm] already running'); return; }
+  try {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    // AWAIT the resume() — Chrome's AudioContext.resume() is async. Scheduling
+    // oscillators on a still-suspended context produces no sound, which was
+    // exactly the "I must mute+unmute to get sound" symptom. By the time we
+    // reach _playOneBeepPattern below, the context is really running.
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+  } catch (e) {
+    console.warn('[alarm] audio resume failed:', e);
+  }
+  // Re-check in case state changed while awaiting (muted mid-await, etc.)
+  if (mission.alertMuted || alarmTimer != null) return;
+  console.log('[alarm] starting (audioCtx state =', audioCtx && audioCtx.state, ')');
+  _playOneBeepPattern();
+  alarmTimer = setInterval(_playOneBeepPattern, 650);
+}
+
+function stopAlarm() {
+  if (alarmTimer != null) { clearInterval(alarmTimer); alarmTimer = null; }
+  if (alarmChain) {
+    try { alarmChain.gain.gain.cancelScheduledValues(audioCtx.currentTime); } catch (_) {}
+    try { alarmChain.gain.gain.setValueAtTime(0.0001, audioCtx.currentTime); } catch (_) {}
+    alarmChain = null;
+  }
+}
+
+// Prime the audio context on the first user interaction. CRITICAL: this
+// function is SYNCHRONOUS (no await) — Chrome's autoplay policy requires
+// audio ops to happen in the same call stack as the user gesture. Any
+// `await` pushes the real audio schedule to a later microtask, which
+// Chrome doesn't consider part of the gesture → context stays suspended →
+// silence. The user then has to mute/unmute (which runs SYNCHRONOUSLY from
+// its click handler) to actually unlock. This fix is why that workaround
+// is no longer needed.
+let _audioPrimed = false;
+function _primeAudioOnce() {
+  if (_audioPrimed) return;
+  try {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    // Fire-and-forget resume (no await). AudioContext.resume() is enough
+    // to count as "started by a gesture" even if the Promise is still pending.
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    // Short audible confirmation chirp — tells the operator "sound is on now"
+    // AND forces Chrome to commit the audio-unlock for real. All synchronous.
+    const t0 = audioCtx.currentTime;
+    const osc  = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 1000;
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.12, t0 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.12);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.13);
+    _audioPrimed = true;
+    console.log('[alarm] audio primed, state =', audioCtx.state);
+    const btn = el('hdr-audio-prime');
+    if (btn) { btn.textContent = '🔊 sound ready'; btn.classList.add('ready');
+               setTimeout(() => { btn.style.display = 'none'; }, 1500); }
+  } catch (e) {
+    console.warn('[alarm] audio prime failed:', e);
+  }
+  document.removeEventListener('click',   _primeAudioOnce);
+  document.removeEventListener('keydown', _primeAudioOnce);
+}
+// Three ways the user can prime: the explicit button (preferred), any click
+// anywhere, or any keypress. Whichever fires first wins.
+el('hdr-audio-prime')?.addEventListener('click', _primeAudioOnce);
+document.addEventListener('click',   _primeAudioOnce);
+document.addEventListener('keydown', _primeAudioOnce);
+
+// Stop the alarm if the tab is closed / navigated away / minimized for long
+// periods. Belt-and-suspenders safety so no audio ever rings "into the void".
+window.addEventListener('beforeunload', () => { try { stopAlarm(); } catch (_) {} });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopAlarm();
+});
 
 // ── Action handlers ────────────────────────────────────────────────────────
 
@@ -405,36 +516,99 @@ function confirmDialog(title, message) {
   el('modal-overlay').classList.add('open');
   return new Promise(res => { _modalResolve = res; });
 }
-el('btn-modal-cancel').addEventListener('click',  () => { el('modal-overlay').classList.remove('open'); _modalResolve?.(false); });
-el('btn-modal-confirm').addEventListener('click', () => { el('modal-overlay').classList.remove('open'); _modalResolve?.(true);  });
+el('btn-modal-cancel') ?.addEventListener('click', () => { el('modal-overlay').classList.remove('open'); _modalResolve?.(false); });
+el('btn-modal-confirm')?.addEventListener('click', () => { el('modal-overlay').classList.remove('open'); _modalResolve?.(true);  });
 
 // ── Wire up buttons ────────────────────────────────────────────────────────
 
-el('btn-clear-dust') .addEventListener('click', clearDust);
-el('btn-neutralize') .addEventListener('click', async () => {
+el('btn-clear-dust') ?.addEventListener('click', clearDust);
+el('btn-neutralize') ?.addEventListener('click', async () => {
   const ok = await confirmDialog('Release neutralizer?',
     'This opens the gate for ' + CFG.gate_open_secs + ' seconds. Proceed?');
   if (ok) neutralize();
 });
-el('btn-reset')      .addEventListener('click', resetMission);
-el('btn-stop-all')   .addEventListener('click', stopAll);
-el('btn-mute-alert') .addEventListener('click', () => {
-  mission.alertMuted = !mission.alertMuted;
-  el('btn-mute-alert').classList.toggle('muted', mission.alertMuted);
-  el('btn-mute-alert').textContent = mission.alertMuted ? '🔇' : '🔊';
-});
-el('fan-manual').addEventListener('change', (e) => {
-  if (fanTimer) { clearInterval(fanTimer); fanTimer = null; el('fan-countdown').textContent = ''; }
-  setFan(e.target.checked, 'manual toggle');
+el('btn-reset')      ?.addEventListener('click', resetMission);
+el('btn-stop-all')   ?.addEventListener('click', stopAll);
+function refreshMuteButton() {
+  const btn = el('btn-mute-alert');
+  if (btn) {
+    btn.classList.toggle('muted', mission.alertMuted);
+    btn.textContent = mission.alertMuted ? '🔇' : '🔊';
+    btn.title = mission.alertMuted ? 'Alert sound MUTED (click to unmute)'
+                                    : 'Alert sound ON (click to mute)';
+  }
+  const eng = el('eng-mute-state');
+  if (eng) eng.textContent = mission.alertMuted ? 'MUTED' : 'ON';
+}
+
+// Engineering-panel diagnostic: play the alarm for 3 seconds regardless of
+// mission state, so you can verify audio works without needing a real
+// detection. Ignores mute (otherwise clicking "test" while muted does nothing
+// and looks broken). Also unlocks the AudioContext for subsequent real
+// alarms since the click counts as the user gesture Chrome requires.
+// Per-node log file list (Engineering panel)
+window.refreshNodeLogs = async function () {
+  try {
+    const r = await fetch('/api/node-logs');
+    const d = await r.json();
+    const box = el('eng-node-logs');
+    if (!box) return;
+    if (!d.files || !d.files.length) {
+      box.innerHTML = '<div class="footer-note">No log files yet. Logs are created on the first message from each board.</div>';
+      return;
+    }
+    const fmtKB = b => b < 1024 ? b + ' B' : (b/1024).toFixed(1) + ' KB';
+    box.innerHTML = '<table class="eng-table"><tbody>' +
+      d.files.map(f => `
+        <tr>
+          <td><code>${f.name}</code></td>
+          <td>${fmtKB(f.size)}</td>
+          <td><a class="btn btn-sm" href="/api/node-logs/${encodeURIComponent(f.name)}">Download</a></td>
+        </tr>`).join('') +
+      '</tbody></table>';
+  } catch (e) { console.warn('refreshNodeLogs failed', e); }
+};
+// Load once on boot + whenever Engineering panel is opened
+window.refreshNodeLogs();
+document.querySelector('.engineering-panel')?.addEventListener('toggle', e => {
+  if (e.target.open) refreshNodeLogs();
 });
 
-el('log-filter')     .addEventListener('change', renderLog);
-el('btn-export-json').addEventListener('click', () => exportLog('json'));
-el('btn-export-csv') .addEventListener('click', () => exportLog('csv'));
-el('btn-export-zip') .addEventListener('click', () => exportLog('zip'));
+el('btn-test-alarm')?.addEventListener('click', () => {
+  const wasMuted = mission.alertMuted;
+  mission.alertMuted = false;
+  startAlarm();
+  setTimeout(() => {
+    stopAlarm();
+    mission.alertMuted = wasMuted;
+    refreshMuteButton();
+  }, 3000);
+});
+el('btn-mute-alert')?.addEventListener('click', () => {
+  mission.alertMuted = !mission.alertMuted;
+  localStorage.setItem('alertMuted', mission.alertMuted ? '1' : '0');
+  refreshMuteButton();
+  if (mission.alertMuted) {
+    stopAlarm();                                  // silence immediately
+  } else if (mission.state === 'MINE_DETECTED') {
+    startAlarm();                                 // resume live
+  }
+});
+refreshMuteButton();   // reflect the persisted preference on load
+
+// (The old 'fan-manual' checkbox was replaced by the always-enabled Fan ON/Fan
+// OFF buttons; its handler has been removed. A dangling el('fan-manual').addEventListener
+// here previously threw a null-reference error that killed every statement
+// below it — including connectWS() — which was the real reason the alert
+// never fired in the browser despite the server detecting correctly.)
+
+el('log-filter')     ?.addEventListener('change', renderLog);
+el('btn-export-json')?.addEventListener('click', () => exportLog('json'));
+el('btn-export-csv') ?.addEventListener('click', () => exportLog('csv'));
+el('btn-export-zip') ?.addEventListener('click', () => exportLog('zip'));
 
 // Engineering servo
-el('eng-servo-slider').addEventListener('input', (e) => {
+el('eng-servo-slider')?.addEventListener('input', (e) => {
   el('eng-servo-value').textContent = e.target.value + '°';
 });
 
@@ -528,11 +702,34 @@ function applyBusSnapshot(bus, serverState) {
   }
 }
 
+function _setWsBadge(state) {
+  const b = el('hdr-ws-status'); if (!b) return;
+  b.textContent = 'WS: ' + state;
+  b.className   = 'hdr-ws-status ws-' + state;
+}
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  _setWsBadge('connecting');
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen  = () => { wsConnected = true; };
-  ws.onclose = () => { wsConnected = false; wsLive = false; setTimeout(connectWS, 2000); };
+  ws.onopen  = () => { wsConnected = true; _setWsBadge('live'); };
+  ws.onclose = () => {
+    // System-off safety: silence the alarm + hide the banner immediately
+    // if we lose the server. Without this, an alarm triggered just before
+    // disconnect would ring forever because no state-change message can
+    // arrive to stop it.
+    wsConnected = false; wsLive = false;
+    _setWsBadge('offline');
+    stopAlarm();
+    const banner = el('mission-alert'); if (banner) banner.hidden = true;
+    // Force the state badge to show DISCONNECTED so the operator knows the
+    // alarm being off isn't the same as "system says all clear".
+    if (mission.state !== 'SEARCHING') {
+      mission.state = 'SEARCHING';
+      const badge = el('mission-state-badge');
+      if (badge) { badge.textContent = '⚠ DISCONNECTED'; badge.dataset.state = 'SEARCHING'; }
+    }
+    setTimeout(connectWS, 2000);
+  };
   ws.onerror = () => { /* onclose will follow */ };
   ws.onmessage = (ev) => {
     try {
@@ -585,13 +782,31 @@ el('btn-reset').onclick = () => {
 el('btn-stop-all').onclick = () => {
   if (wsConnected) postMission('stop-all'); else stopAll();
 };
-el('fan-manual').onchange = (e) => {
-  if (wsConnected) postMission('manual-fan', { on: e.target.checked });
-  else {
-    if (fanTimer) { clearInterval(fanTimer); fanTimer = null; el('fan-countdown').textContent = ''; }
-    setFan(e.target.checked, 'manual toggle');
-  }
-};
+// Always-available manual overrides. These bypass the mission state machine
+// and talk directly to node1's relay (fan) and servo (gate) via the server.
+// Gate angles come from /api/config so operator doesn't need to know numbers.
+let _gateAngleOpen = 120, _gateAngleClosed = 30;
+fetch('/api/config').then(r => r.json()).then(cfg => {
+  if (cfg.gate_angle_open   != null) _gateAngleOpen   = cfg.gate_angle_open;
+  if (cfg.gate_angle_closed != null) _gateAngleClosed = cfg.gate_angle_closed;
+}).catch(() => {});
+
+el('btn-fan-on') ?.addEventListener('click', () => {
+  if (wsConnected) postMission('manual-fan', { on: true });
+  else             setFan(true,  'manual button');
+});
+el('btn-fan-off')?.addEventListener('click', () => {
+  if (wsConnected) postMission('manual-fan', { on: false });
+  else             setFan(false, 'manual button');
+});
+el('btn-gate-open') ?.addEventListener('click', () => {
+  if (wsConnected) postMission('manual-gate', { angle: _gateAngleOpen });
+  else             setGate(true,  'manual button');
+});
+el('btn-gate-close')?.addEventListener('click', () => {
+  if (wsConnected) postMission('manual-gate', { angle: _gateAngleClosed });
+  else             setGate(false, 'manual button');
+});
 el('eng-servo-slider').addEventListener('change', (e) => {
   if (wsConnected) postMission('manual-gate', { angle: Number(e.target.value) });
 });

@@ -21,27 +21,79 @@
 
 <main class="dashboard">
 
-  <!-- ── Cameras ────────────────────────────────────────────────────────── -->
+  <!-- ── Discovered Devices ─────────────────────────────────────────────── -->
   <div class="panel">
     <div class="panel-hdr">
-      <span class="panel-title">CAMERAS</span>
-      <button class="btn btn-sm" id="btn-scan" onclick="scanCameras()">⟳ Scan Network</button>
+      <span class="panel-title">DISCOVERED DEVICES</span>
+      <span class="footer-note" id="devices-updated">updating…</span>
     </div>
     <div class="panel-body">
       <div class="settings-note">
-        Camera 2 is the MLX90640 thermal stream — its source is auto-discovered via mDNS
-        (<code>_thermal._tcp.local.</code>) and cannot be overridden from here.
-        Only Camera 1 (the HTTP MJPEG source) is configurable below.
+        Live from MQTT telemetry. Empty rows = board isn't reaching the broker.
+      </div>
+      <table class="eng-table" id="devices-table">
+        <thead>
+          <tr>
+            <th>Board</th>
+            <th>Status</th>
+            <th>IP</th>
+            <th>Hostname (.local)</th>
+            <th>RSSI</th>
+            <th>Uptime</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="devices-body">
+          <tr><td colspan="7" class="eng-empty">Waiting for first telemetry…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ── Network Scanner ────────────────────────────────────────────────── -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span class="panel-title">NETWORK SCANNER</span>
+      <button class="btn btn-sm" id="btn-netscan" onclick="scanNetwork()">⟳ Full Network Scan</button>
+    </div>
+    <div class="panel-body">
+      <div class="settings-note">
+        Scans every host on the current /24 for open TCP ports. 5–15 seconds.
+      </div>
+      <div id="netscan-status" class="disc-status" style="display:none"></div>
+      <table class="eng-table" id="netscan-table" style="display:none">
+        <thead>
+          <tr>
+            <th>IP</th>
+            <th>MAC</th>
+            <th>Hostname</th>
+            <th>Open ports</th>
+            <th>Likely identity</th>
+          </tr>
+        </thead>
+        <tbody id="netscan-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ── Camera fallback URL (normally not needed — MQTT auto-discovers) ─── -->
+  <div class="panel">
+    <div class="panel-hdr">
+      <span class="panel-title">CAMERA FALLBACK URL</span>
+    </div>
+    <div class="panel-body">
+      <div class="settings-note">
+        Used only if the ESP32-CAM hasn't published its IP via MQTT yet.
+        Normally leave untouched — the dashboard auto-tracks the live cam IP.
       </div>
       <div class="disc-url-row">
-        <span class="disc-label">CAM 1</span>
+        <span class="disc-label">URL</span>
         <input class="disc-input" id="disc-cam1-url" type="text"
-               placeholder="http://…/mjpeg" spellcheck="false"
+               placeholder="http://cam-drone.local/stream" spellcheck="false"
                value="{{ cam1_url }}">
         <button class="btn btn-sm" onclick="applyCamera('cam1')">Apply</button>
       </div>
       <div id="disc-status" class="disc-status" style="display:none"></div>
-      <div id="disc-results" class="disc-results"></div>
     </div>
   </div>
 
@@ -56,23 +108,14 @@
         <code>server/.env</code> and restart the server.
       </div>
       <div class="kv-row"><span class="kv-k">Safe altitude range</span>  <span class="kv-v" id="s-alt-range">—</span></div>
+      <div class="kv-row"><span class="kv-k">Detection range</span>      <span class="kv-v" id="s-mine-range">—</span></div>
+      <div class="kv-row"><span class="kv-k">Detection debounce</span>   <span class="kv-v" id="s-detect-streak">—</span></div>
+      <div class="kv-row"><span class="kv-k">Auto-clear alert after</span><span class="kv-v" id="s-mine-clear">—</span></div>
       <div class="kv-row"><span class="kv-k">Clear-dust cycle</span>     <span class="kv-v" id="s-clear-dust">—</span></div>
       <div class="kv-row"><span class="kv-k">Gate open duration</span>   <span class="kv-v" id="s-gate-open">—</span></div>
-      <div class="kv-row"><span class="kv-k">Detection debounce</span>   <span class="kv-v" id="s-detect-streak">—</span></div>
     </div>
   </div>
 
-  <!-- ── Runtime ────────────────────────────────────────────────────────── -->
-  <div class="panel">
-    <div class="panel-hdr">
-      <span class="panel-title">RUNTIME</span>
-    </div>
-    <div class="panel-body">
-      <div class="kv-row"><span class="kv-k">Simulation mode</span><span class="kv-v" id="s-sim">—</span></div>
-      <div class="kv-row"><span class="kv-k">Poll interval</span>  <span class="kv-v" id="s-poll">—</span></div>
-      <div class="kv-row"><span class="kv-k">Thermal mDNS</span>   <span class="kv-v">_thermal._tcp.local.</span></div>
-    </div>
-  </div>
 
 </main>
 
@@ -86,48 +129,50 @@
       const r = await fetch('/api/config');
       if (!r.ok) throw new Error(r.status);
       const d = await r.json();
-      el('s-alt-range').textContent    = `${d.safe_alt_min_cm}–${d.safe_alt_max_cm} cm`;
-      el('s-clear-dust').textContent   = `${d.clear_dust_secs} s`;
-      el('s-gate-open').textContent    = `${d.gate_open_secs} s`;
+      el('s-alt-range').textContent     = `${d.safe_alt_min_cm}–${d.safe_alt_max_cm} cm`;
+      el('s-mine-range').textContent    = `${d.mine_detect_min_cm}–${d.mine_detect_max_cm} cm`;
+      el('s-mine-clear').textContent    = `${d.mine_clear_secs} s out of range`;
       el('s-detect-streak').textContent = `${d.detect_streak} consecutive readings`;
-      el('s-sim').textContent  = d.simulation_mode ? 'ON' : 'off';
-      el('s-poll').textContent = d.poll_interval_ms + ' ms';
+      el('s-clear-dust').textContent    = `${d.clear_dust_secs} s`;
+      el('s-gate-open').textContent     = `${d.gate_open_secs} s`;
     } catch (e) {
       console.warn('Config load failed:', e);
     }
   }
 
-  async function scanCameras() {
-    const btn = el('btn-scan');
-    const status  = el('disc-status');
-    const results = el('disc-results');
+  async function scanNetwork() {
+    const btn    = el('btn-netscan');
+    const status = el('netscan-status');
+    const table  = el('netscan-table');
+    const body   = el('netscan-body');
     btn.disabled = true;
-    btn.textContent = '⟳ Scanning…';
+    btn.textContent = '⟳ Scanning (may take 10-15 s)…';
     status.style.display = 'block';
-    status.textContent   = 'Scanning local subnet…';
-    results.innerHTML    = '';
+    status.textContent   = 'Scanning local subnet across all probed ports…';
+    table.style.display  = 'none';
+    body.innerHTML       = '';
     try {
-      const r = await fetch('/api/scan-cameras');
+      const r = await fetch('/api/scan-network');
       const d = await r.json();
       if (d.error) throw new Error(d.error);
-      status.textContent = `Scanned ${d.subnet} — ${d.found.length} host(s) with port 80 open.`;
-      results.innerHTML = d.found.map(h => `
-        <div class="disc-result-row">
-          <span class="disc-ip">${h.ip}</span>
-          <span class="disc-mac">${h.mac}</span>
-          <button class="btn btn-sm" onclick="fillCamera('${h.ip}')">→ CAM1</button>
-        </div>
-      `).join('');
+      status.textContent = `Scanned ${d.scanned_hosts} hosts on ${d.subnet} — `
+                        + `${d.open_hosts} responded on probed ports `
+                        + `(${d.ports_probed.join(', ')}).`;
+      table.style.display = d.found.length ? 'table' : 'none';
+      body.innerHTML = d.found.map(h => `
+        <tr>
+          <td><code>${h.ip}</code></td>
+          <td><code>${h.mac}</code></td>
+          <td>${h.hostname ? `<code>${h.hostname}</code>` : '—'}</td>
+          <td>${h.ports.map(p => `<span title="${p.label}" class="netscan-port">${p.port}</span>`).join(' ')}</td>
+          <td>${h.identity || '—'}</td>
+        </tr>`).join('');
     } catch (e) {
       status.textContent = 'Scan failed: ' + e.message;
     } finally {
       btn.disabled = false;
-      btn.textContent = '⟳ Scan Network';
+      btn.textContent = '⟳ Full Network Scan';
     }
-  }
-
-  function fillCamera(ip) {
-    el('disc-cam1-url').value = `http://${ip}/mjpeg`;
   }
 
   async function applyCamera(cam) {
@@ -147,7 +192,63 @@
       : `Error: ${d.error || 'unknown'}`;
   }
 
+  // ── Discovered devices (polled every 3s from /api/mission/state) ──
+  const DEVICE_SPEC = [
+    { key: 'drone', label: 'node1 (drone)', host: 'node1-drone.local', open: null },
+    { key: 'cam',   label: 'cam (ESP32-CAM)', host: 'cam-drone.local',
+      open: (ip) => ip ? `http://${ip}/stream` : null },
+    { key: 'mine',  label: 'node2 (mine-sim)', host: 'node2-mine.local', open: null },
+  ];
+
+  function fmtUptime(s) {
+    if (s == null) return '—';
+    const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600),
+          m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (d) return `${d}d ${h}h`;
+    if (h) return `${h}h ${m}m`;
+    if (m) return `${m}m ${sec}s`;
+    return `${sec}s`;
+  }
+
+  async function loadDevices() {
+    try {
+      const r = await fetch('/api/mission/state');
+      if (!r.ok) throw new Error(r.status);
+      const d = await r.json();
+      const bus = d.bus || {};
+      const rows = DEVICE_SPEC.map(spec => {
+        const b = bus[spec.key] || {};
+        const online = !!b.online;
+        // When offline, blank out the live-only fields so they can't mislead.
+        // IP + uptime shown as "last seen …" so the operator knows it's stale.
+        const ip   = online && b.ip   ? b.ip                   : '—';
+        const rssi = online && b.rssi != null ? b.rssi + ' dBm': '—';
+        const up   = online ? fmtUptime(b.uptime_s)            : '—';
+        const openHref = online && spec.open ? spec.open(b.ip) : null;
+        const openBtn = openHref
+          ? `<a class="btn btn-sm" href="${openHref}" target="_blank" rel="noopener">Open</a>`
+          : '';
+        return `
+          <tr class="${online ? 'row-online' : 'row-offline'}">
+            <td>${spec.label}</td>
+            <td><span class="dot ${online ? 'on' : 'off'}" style="display:inline-block"></span> ${online ? 'online' : 'offline'}</td>
+            <td>${ip !== '—' ? `<code>${ip}</code>` : '—'}</td>
+            <td><code>${spec.host}</code></td>
+            <td>${rssi}</td>
+            <td>${up}</td>
+            <td>${openBtn}</td>
+          </tr>`;
+      }).join('');
+      el('devices-body').innerHTML = rows;
+      el('devices-updated').textContent = `updated ${new Date().toLocaleTimeString()}`;
+    } catch (e) {
+      el('devices-updated').textContent = 'update failed: ' + e.message;
+    }
+  }
+
   loadConfig();
+  loadDevices();
+  setInterval(loadDevices, 3000);
 </script>
 
 </body>

@@ -1,14 +1,16 @@
 // ============================================================================
 // node2 — MINE (ultrasonic in a mock mine prototype)
 // ----------------------------------------------------------------------------
-// Publishes mine/proximity at 10 Hz with hysteresis on the overhead flag so
-// edge jitter doesn't cause false trigger/release in the server-side detector.
+// DUMB SENSOR DESIGN: node2 only measures distance and publishes it. ALL
+// detection logic — thresholds, hysteresis, debounce, auto-clear — lives on
+// the server (see server/mission.py + MINE_DETECT_*_CM in .env). That way
+// the operator can retune the detection window at any time without
+// reflashing this board.
 //
-//   overhead = true   when distance < OVERHEAD_ON_CM  for OVERHEAD_STREAK readings
-//   overhead = false  when distance > OVERHEAD_OFF_CM for OVERHEAD_STREAK readings
+// Payload is {"cm": <float>} at 10 Hz on topic mine/proximity.
 //
 // The operator UI must NOT present this as "mine reported" — the server
-// re-frames it as the drone's own detection. See docs/CONTENT framing.
+// re-frames it as the drone's own detection.
 // ============================================================================
 
 #include <WiFi.h>
@@ -25,10 +27,6 @@
 #define SAMPLE_HZ       10
 #define TELEMETRY_MS    1000
 
-#define OVERHEAD_ON_CM     60     // closer than this = overhead
-#define OVERHEAD_OFF_CM    80     // farther than this = clear  (hysteresis gap)
-#define OVERHEAD_STREAK    3      // consecutive readings required
-
 #define T_STATUS         "mine/status"
 #define T_PROXIMITY      "mine/proximity"
 
@@ -36,8 +34,6 @@ WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 
 unsigned long lastSampleMs = 0, lastTelemetryMs = 0;
-bool overhead = false;
-int onStreak = 0, offStreak = 0;
 
 static float readCm() {
   digitalWrite(HCSR04_TRIG, LOW);  delayMicroseconds(2);
@@ -48,9 +44,49 @@ static float readCm() {
   return (us * 0.0343f) / 2.0f;
 }
 
+// mDNS-discovered broker — re-queried on every disconnect so the ESP32
+// never needs a reflash just because the router handed out a new subnet.
+IPAddress brokerIp;
+uint16_t  brokerPort = MQTT_PORT;
+
+static bool discoverBroker() {
+  Serial.println("mDNS: querying _mqtt._tcp.local ...");
+  int n = MDNS.queryService("mqtt", "tcp");
+  int pick = -1;
+  for (int i = 0; i < n; i++) {
+    String host = MDNS.hostname(i);
+    host.toLowerCase();
+    if (host.startsWith("esp32") || host.startsWith("node") || host.startsWith("cam")) {
+      Serial.printf("mDNS: skipping bogus broker %s at %s:%u\n",
+                    host.c_str(), MDNS.address(i).toString().c_str(), MDNS.port(i));
+      continue;
+    }
+    pick = i; break;
+  }
+  if (pick < 0 && n > 0) pick = 0;
+  if (pick >= 0) {
+    brokerIp   = MDNS.address(pick);
+    brokerPort = MDNS.port(pick);
+    Serial.printf("mDNS: broker %s at %s:%u\n",
+                  MDNS.hostname(pick).c_str(), brokerIp.toString().c_str(), brokerPort);
+    return true;
+  }
+  if (strlen(MQTT_HOST) > 0 && brokerIp.fromString(MQTT_HOST)) {
+    brokerPort = MQTT_PORT;
+    Serial.printf("mDNS failed — fallback to hardcoded %s:%u\n",
+                  MQTT_HOST, MQTT_PORT);
+    return true;
+  }
+  Serial.println("mDNS failed and no usable fallback — will retry");
+  return false;
+}
+
 static bool mqttReconnect() {
   if (mqtt.connected()) return true;
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  if (!discoverBroker()) return false;
+  mqtt.setServer(brokerIp, brokerPort);
+  mqtt.setKeepAlive(5);                   // detect dead broker in 5s not 15s
+  mqtt.setSocketTimeout(5);               // don't hang on half-open sockets
   if (!mqtt.connect(NODE2_HOSTNAME, nullptr, nullptr,
                     T_STATUS, 0, true, "offline")) {
     Serial.printf("mqtt connect failed state=%d\n", mqtt.state());
@@ -62,10 +98,10 @@ static bool mqttReconnect() {
 }
 
 static void publishProximity(float cm) {
-  StaticJsonDocument<64> d;
-  d["cm"]       = cm;
-  d["overhead"] = overhead;
-  char buf[64]; size_t n = serializeJson(d, buf);
+  // Dumb sensor: just publish the raw distance. Server does all thresholding.
+  StaticJsonDocument<32> d;
+  d["cm"] = cm;
+  char buf[32]; size_t n = serializeJson(d, buf);
   mqtt.publish(T_PROXIMITY, (uint8_t*)buf, n, false);
 }
 
@@ -85,7 +121,10 @@ void setup() {
   while (WiFi.status() != WL_CONNECTED) { delay(300); Serial.print("."); }
   Serial.printf("\nIP=%s\n", WiFi.localIP().toString().c_str());
 
-  if (MDNS.begin(NODE2_HOSTNAME)) MDNS.addService("mqtt", "tcp", 1883);
+  // mDNS hostname only — do NOT advertise an "mqtt" service here! This is a
+  // CLIENT, not a broker. (Was previously making other boards try to connect
+  // to this one thinking it was the broker.)
+  MDNS.begin(NODE2_HOSTNAME);
   ArduinoOTA.setHostname(NODE2_HOSTNAME);
   ArduinoOTA.begin();
 
@@ -102,18 +141,11 @@ void loop() {
   if (now - lastSampleMs >= (1000 / SAMPLE_HZ)) {
     lastSampleMs = now;
     float cm = readCm();
-    if (cm < 0) {
-      // Out of range -> not overhead
-      onStreak = 0; offStreak++;
-      if (overhead && offStreak >= OVERHEAD_STREAK) { overhead = false; }
-      publishProximity(999.0f);
-    } else {
-      if (cm < OVERHEAD_ON_CM) { onStreak++; offStreak = 0;
-        if (!overhead && onStreak >= OVERHEAD_STREAK) { overhead = true;  Serial.println("overhead=true"); }
-      } else if (cm > OVERHEAD_OFF_CM) { offStreak++; onStreak = 0;
-        if (overhead && offStreak >= OVERHEAD_STREAK) { overhead = false; Serial.println("overhead=false"); }
-      } else { onStreak = 0; offStreak = 0; }   // dead band — no change
-      publishProximity(cm);
+    // Out-of-range echo (no reflection returned within 30 ms) publishes 999 cm
+    // so the server sees it as "clearly far away" rather than silence.
+    publishProximity(cm < 0 ? 999.0f : cm);
+    if ((int)now / 1000 != (int)(now - 100) / 1000) {        // once per second
+      Serial.printf("distance: %.1f cm\n", cm < 0 ? 999.0f : cm);
     }
   }
 

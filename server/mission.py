@@ -42,6 +42,11 @@ _lock = threading.Lock()
 _state = "SEARCHING"
 _mission_id: Optional[str] = None
 _overhead_streak = 0
+# Timer that auto-dismisses the MINE_DETECTED alert after MINE_CLEAR_SECS,
+# regardless of whether the object is still in range. Replaces the older
+# "out-of-range for N seconds" logic — the alert is now a fixed-duration
+# pulse so the operator always gets a predictable 5-second visual + sound.
+_alert_dismiss_timer: Optional[threading.Timer] = None
 
 _log: list[dict] = []           # per-process copy, flushed to disk on every append
 
@@ -146,29 +151,90 @@ def _publish_state(reason: str, take_snapshot: bool) -> None:
             logger.debug("listener error: %s", exc)
 
 
+def _refresh_alert_dismiss_timer() -> None:
+    """(Re-)arm the MINE_DETECTED auto-dismiss timer for MINE_CLEAR_SECS seconds.
+    Caller MUST already hold _lock."""
+    global _alert_dismiss_timer
+    if _alert_dismiss_timer is not None:
+        _alert_dismiss_timer.cancel()
+    def _auto_dismiss():
+        with _lock:
+            if _state == "MINE_DETECTED":
+                _transition("SEARCHING",
+                            f"mine out of range for {config.MINE_CLEAR_SECS}s",
+                            take_snapshot=False)
+    _alert_dismiss_timer = threading.Timer(config.MINE_CLEAR_SECS, _auto_dismiss)
+    _alert_dismiss_timer.daemon = True
+    _alert_dismiss_timer.start()
+
+
 def _transition(new_state: str, reason: str, take_snapshot: bool = True) -> None:
-    global _state
+    global _state, _alert_dismiss_timer
     if new_state not in STATES:
         raise ValueError(f"bad state {new_state}")
     _state = new_state
+
+    # Cancel any pending auto-dismiss from a previous MINE_DETECTED
+    if _alert_dismiss_timer is not None:
+        _alert_dismiss_timer.cancel()
+        _alert_dismiss_timer = None
+
     if new_state == "SEARCHING":
-        # New mission on each return to SEARCHING
         global _mission_id, _overhead_streak
         _mission_id = None
         _overhead_streak = 0
+    elif new_state == "MINE_DETECTED":
+        # Arm the auto-dismiss timer. Every subsequent in-range proximity
+        # reading refreshes it (see _on_mine_proximity), so the alert stays
+        # until the mine has been OUT of range for MINE_CLEAR_SECS seconds.
+        _refresh_alert_dismiss_timer()
+
     _publish_state(reason, take_snapshot=take_snapshot)
 
 
 # ── Detection pump ──────────────────────────────────────────────────────────
 
+def _on_mine_offline() -> None:
+    """When the mine ESP32 goes offline, we can't trust any pending detection.
+    Clear any active MINE_DETECTED state so the operator doesn't see a stale
+    alarm from the last reading before the board dropped."""
+    with _lock:
+        if _state == "MINE_DETECTED":
+            _transition("SEARCHING",
+                        "mine sensor went OFFLINE — alert auto-cleared",
+                        take_snapshot=False)
+        global _overhead_streak
+        _overhead_streak = 0
+
+
 def _on_mine_proximity(topic: str, payload: bytes) -> None:
+    global _overhead_streak
+    # Ignore proximity readings when the mine board isn't currently online.
+    # A stale reading from a dropped board must NEVER trigger an alert.
+    snap = mqtt_bus.snapshot()
+    if not snap.get("mine", {}).get("online", False):
+        with _lock:
+            _overhead_streak = 0
+        return
+
     try:
         d = json.loads(payload.decode())
     except Exception:
         return
-    overhead = bool(d.get("overhead"))
+    cm = d.get("cm")
+    if cm is None:
+        return
+    cm = float(cm)
+    overhead = (cm > config.MINE_DETECT_MIN_CM and cm <= config.MINE_DETECT_MAX_CM)
+
     with _lock:
-        global _overhead_streak
+        # While MINE_DETECTED: every in-range reading refreshes the dismiss
+        # timer so the alert stays on for MINE_CLEAR_SECS past the LAST
+        # in-range reading, not a fixed 5-second pulse from first detection.
+        if _state == "MINE_DETECTED":
+            if overhead:
+                _refresh_alert_dismiss_timer()
+            return
         if _state != "SEARCHING":
             return
         _overhead_streak = (_overhead_streak + 1) if overhead else 0
@@ -199,9 +265,9 @@ def _publish_gate(open_: bool, reason: str) -> None:
 
 def clear_dust() -> dict:
     with _lock:
-        if _state not in ("MINE_DETECTED", "CLEARING_DUST"):
-            return {"ok": False, "error": f"wrong state: {_state}"}
-        if _state == "MINE_DETECTED":
+        # Always allow — operator can clear dust at any time, not just after
+        # a detection. The state transition is informational, not a lock.
+        if _state != "CLEARING_DUST":
             _transition("CLEARING_DUST", "operator: clear dust")
         _cancel_timers()
         _publish_fan(True, "clear-dust cycle")
@@ -220,9 +286,9 @@ def clear_dust() -> dict:
 
 def release_neutralizer() -> dict:
     with _lock:
-        if _state != "CLEARING_DUST":
-            return {"ok": False, "error": f"wrong state: {_state}"}
-        _transition("NEUTRALIZING", "operator: release neutralizer")
+        # Always allow — operator can release the gate at any time.
+        if _state != "NEUTRALIZING":
+            _transition("NEUTRALIZING", "operator: release neutralizer")
         _cancel_timers()
         _publish_gate(True, "release")
         secs = config.GATE_OPEN_SECS
@@ -249,12 +315,17 @@ def reset_mission() -> dict:
 
 
 def stop_all() -> dict:
-    """Emergency: fan off, gate closed. State NOT changed."""
+    """Emergency STOP: fan off, gate closed, alert cleared.
+    Also forces the state back to SEARCHING so the dashboard's alarm banner
+    + sound immediately stop — operators should get silence when they hit
+    the big red button, not a residual alarm from whatever state preceded it."""
     with _lock:
         _cancel_timers()
         _publish_fan(False, "STOP ALL")
         _publish_gate(False, "STOP ALL")
         _emit(kind="safety", note="STOP ALL triggered by operator")
+        if _state != "SEARCHING":
+            _transition("SEARCHING", "STOP ALL: alert cleared", take_snapshot=False)
         return {"ok": True, "state": _state}
 
 
@@ -278,6 +349,17 @@ def current_state() -> str:
     return _state
 
 
+def force_state(new_state: str) -> dict:
+    """Debug endpoint — directly force a mission state transition, bypassing
+    all sensor input. Used from the dashboard's Engineering panel to isolate
+    UI-render bugs from detection-pipeline bugs."""
+    if new_state not in STATES:
+        return {"ok": False, "error": f"unknown state: {new_state}"}
+    with _lock:
+        _transition(new_state, f"forced by operator", take_snapshot=False)
+    return {"ok": True, "state": new_state}
+
+
 def log_snapshot(limit: int = 500) -> list[dict]:
     return list(_log[-limit:])
 
@@ -296,6 +378,8 @@ def unregister_listener(cb: Callable[[dict], None]) -> None:
 def start() -> None:
     _load_log()
     mqtt_bus.on_topic(mqtt_bus.T_MINE_PROXIMITY, _on_mine_proximity)
+    # Clear any active alert if the mine board drops offline mid-mission.
+    mqtt_bus.on_board_offline("mine", _on_mine_offline)
     # Publish initial state so subscribers see something retained
     mqtt_bus.publish(mqtt_bus.T_MISSION_STATE, {"state": _state}, retain=True)
     logger.info("mission engine started; state=%s", _state)

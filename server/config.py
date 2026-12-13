@@ -29,6 +29,19 @@ CLEAR_DUST_SECS  = int(env("CLEAR_DUST_SECS",  default="5"))
 GATE_OPEN_SECS   = int(env("GATE_OPEN_SECS",   default="2"))
 DETECT_STREAK    = int(env("DETECT_STREAK",    default="5"))
 DETECT_REQUIRE_THERMAL = env.bool("DETECT_REQUIRE_THERMAL", default=False)
+
+# Detection range — the "mine detected" state fires when node2's distance
+# reading falls inside [MINE_DETECT_MIN_CM, MINE_DETECT_MAX_CM] for
+# DETECT_STREAK consecutive readings. Edit either value here or in .env and
+# restart the server — no firmware reflash required.
+MINE_DETECT_MIN_CM = int(env("MINE_DETECT_MIN_CM", default="0"))
+MINE_DETECT_MAX_CM = int(env("MINE_DETECT_MAX_CM", default="50"))
+
+# Auto-clear the MINE_DETECTED alert and return to SEARCHING when the drone
+# moves back out of the detection range for this many seconds. Only applies
+# while state == MINE_DETECTED — once the operator has started CLEARING_DUST
+# or later, the mission continues and never auto-resets.
+MINE_CLEAR_SECS = int(env("MINE_CLEAR_SECS", default="5"))
 GATE_ANGLE_OPEN   = int(env("GATE_ANGLE_OPEN",   default="120"))
 GATE_ANGLE_CLOSED = int(env("GATE_ANGLE_CLOSED", default="30"))
 

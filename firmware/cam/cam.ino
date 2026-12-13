@@ -47,6 +47,7 @@ WebServer server(80);
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 
+bool cameraOk = false;              // set true in setup() if camera initialized
 unsigned long lastTelemetryMs = 0;
 
 // ── Camera init ────────────────────────────────────────────────────────────
@@ -68,12 +69,22 @@ static bool initCamera() {
 }
 
 // ── HTTP handlers ──────────────────────────────────────────────────────────
+// CRITICAL: handleStream runs a long-lived inner loop. We MUST keep servicing
+// mqtt.loop() inside it, otherwise the MQTT keepalive times out after ~15-30s
+// and the broker drops the cam even though it's actively streaming. We also
+// re-publish cam/status inside the loop so the server's presence sweep sees us.
 static void handleStream() {
+  if (!cameraOk) {
+    server.send(503, "text/plain", "camera init failed — see Serial Monitor for cause");
+    return;
+  }
   WiFiClient client = server.client();
   server.sendContent_P(PSTR(
     "HTTP/1.1 200 OK\r\n"
     "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
   ));
+  unsigned long lastMqttKeepaliveMs = 0;
+  unsigned long lastTelemetryInStreamMs = 0;
   while (client.connected()) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) break;
@@ -82,6 +93,19 @@ static void handleStream() {
     client.print("\r\n");
     esp_camera_fb_return(fb);
     if (!client.connected()) break;
+
+    // Service MQTT every ~100 ms so keepalive doesn't time out
+    unsigned long now = millis();
+    if (now - lastMqttKeepaliveMs > 100) {
+      lastMqttKeepaliveMs = now;
+      if (mqtt.connected()) mqtt.loop(); else mqttReconnect();
+    }
+    // Re-publish status every 2 s during streaming so the dashboard's
+    // presence sweep (10 s timeout) sees us alive while we stream.
+    if (now - lastTelemetryInStreamMs > 2000) {
+      lastTelemetryInStreamMs = now;
+      if (mqtt.connected()) mqtt.publish(T_STATUS, statusJson().c_str(), true);
+    }
   }
 }
 static void handleCapture() {
@@ -106,9 +130,48 @@ static String statusJson() {
 static void handleStatus() { server.send(200, "application/json", statusJson()); }
 
 // ── MQTT ──────────────────────────────────────────────────────────────────
+// mDNS-discovered broker — never trust a baked-in IP; re-query on disconnect.
+IPAddress brokerIp;
+uint16_t  brokerPort = MQTT_PORT;
+
+static bool discoverBroker() {
+  int n = MDNS.queryService("mqtt", "tcp");
+  // Prefer a hostname that looks like a real server (not another ESP32 that
+  // mistakenly re-advertised itself as a broker). Fallback to the first hit.
+  int pick = -1;
+  for (int i = 0; i < n; i++) {
+    String host = MDNS.hostname(i);
+    host.toLowerCase();
+    if (host.startsWith("esp32") || host.startsWith("node") || host.startsWith("cam")) {
+      Serial.printf("mDNS: skipping bogus broker %s at %s:%u\n",
+                    host.c_str(), MDNS.address(i).toString().c_str(), MDNS.port(i));
+      continue;
+    }
+    pick = i;
+    break;
+  }
+  if (pick < 0 && n > 0) pick = 0;   // last-resort: take whatever we got
+  if (pick >= 0) {
+    brokerIp   = MDNS.address(pick);
+    brokerPort = MDNS.port(pick);
+    Serial.printf("mDNS: broker %s at %s:%u\n",
+                  MDNS.hostname(pick).c_str(), brokerIp.toString().c_str(), brokerPort);
+    return true;
+  }
+  if (strlen(MQTT_HOST) > 0 && brokerIp.fromString(MQTT_HOST)) {
+    brokerPort = MQTT_PORT;
+    Serial.printf("mDNS failed — fallback %s:%u\n", MQTT_HOST, MQTT_PORT);
+    return true;
+  }
+  return false;
+}
+
 static bool mqttReconnect() {
   if (mqtt.connected()) return true;
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  if (!discoverBroker()) return false;
+  mqtt.setServer(brokerIp, brokerPort);
+  mqtt.setKeepAlive(5);                   // detect dead broker in 5s not 15s
+  mqtt.setSocketTimeout(5);               // don't hang on half-open sockets
   if (!mqtt.connect(CAM_HOSTNAME, nullptr, nullptr, T_STATUS, 0, true, "offline")) return false;
   mqtt.publish(T_STATUS, statusJson().c_str(), true);
   return true;
@@ -120,7 +183,15 @@ void setup() {
   delay(500);
   Serial.println("\ncam — ESP32-CAM drone camera");
 
-  if (!initCamera()) { Serial.println("camera init FAILED"); while (true) delay(1000); }
+  cameraOk = initCamera();
+  if (!cameraOk) {
+    // Don't halt. Keep WiFi + MQTT alive so the board is visible in
+    // Discovered Devices and we can diagnose the camera issue from the UI.
+    Serial.println("camera init FAILED — continuing without camera");
+    Serial.println("  likely causes: wrong board selected in Arduino IDE");
+    Serial.println("  (must be 'AI Thinker ESP32-CAM'), bad ribbon cable,");
+    Serial.println("  or camera module not seated properly");
+  }
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(CAM_HOSTNAME);

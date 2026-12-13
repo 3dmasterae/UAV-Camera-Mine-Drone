@@ -27,7 +27,7 @@
 
 #include <ESP32Servo.h>
 
-#define SERVO_PIN      13
+#define SERVO_PIN      26
 #define SERVO_MIN_US   500     // SG90 rough endpoints
 #define SERVO_MAX_US   2400
 

@@ -37,9 +37,15 @@
   </div>
   <div class="header-right">
     <div class="hdr-device"><span class="dot" id="dot-drone"></span>DRONE</div>
-    <div class="hdr-device"><span class="dot" id="dot-camera"></span>CAMERA</div>
-    <div class="hdr-device"><span class="dot" id="dot-mine"></span>MINE-SIM</div>
+    <div class="hdr-device"><span class="dot" id="dot-cam1"></span>CAMERA</div>
+    <div class="hdr-device"><span class="dot" id="dot-thermal"></span>THERMAL</div>
+    <div class="hdr-device"><span class="dot" id="dot-mine"></span>DETECTOR</div>
     <span class="hdr-ts" id="clock">—</span>
+    <span class="hdr-ws-status" id="hdr-ws-status" title="WebSocket connection to server">WS: —</span>
+    <button class="hdr-audio-prime" id="hdr-audio-prime"
+            title="Chrome blocks audio until you click once per session. Click this once to enable the alert sound.">
+      🔊 Enable Sound
+    </button>
     <a class="hdr-settings-link" href="/settings" title="Settings">⚙</a>
   </div>
 </header>
@@ -47,54 +53,58 @@
 <!-- ── Alert banner (hidden until MINE_DETECTED+) ─────────────────────────── -->
 <div class="mission-alert" id="mission-alert" hidden>
   <span class="mission-alert-text">⚠ MINE DETECTED BELOW DRONE</span>
-  <span class="mission-alert-meta">
-    altitude <strong id="alert-alt">—</strong> cm
-    &nbsp;·&nbsp; thermal max <strong id="alert-thermal">—</strong> °C
-  </span>
-  <button class="btn btn-sm" id="btn-mute-alert" title="Mute alert sound">🔇</button>
+  <button class="btn btn-sm" id="btn-mute-alert" title="Mute alert sound">🔊</button>
 </div>
 
 <main class="dashboard">
 
-  <!-- ── Drone view + altitude ─────────────────────────────────────────────── -->
-  <div class="drone-row">
+  <!-- ── Top row: CAMERA + THERMAL + ALTITUDE, all always visible ────────── -->
+  <div class="cameras-row cameras-row-3col">
 
-    <!-- Drone camera (with optional thermal overlay) -->
-    <div class="panel drone-view-panel">
+    <!-- Visible camera — the single ESP32-CAM -->
+    <div class="panel feed-panel">
       <div class="panel-hdr">
-        <span class="panel-title">DRONE VIEW</span>
-        <div class="view-mode-switch" id="view-mode-switch">
-          <button class="view-btn active" data-mode="camera">Camera</button>
-          <button class="view-btn" data-mode="thermal">Thermal</button>
-          <button class="view-btn" data-mode="overlay">Overlay</button>
-        </div>
+        <span class="panel-title">CAMERA</span>
+        <span class="dot" id="dot-cam1-hdr"></span>
         <button class="btn btn-sm cam-fs-btn" title="Fullscreen"
-                onclick="toggleCamFullscreen('drone-view')">⛶</button>
+                onclick="toggleCamFullscreen('cam1-view')">⛶</button>
       </div>
-      <div class="camera-viewport drone-view" id="drone-view-viewport" data-mode="camera">
-        <img id="camera-feed" class="feed-base" src="{{ camera_url }}" alt="Drone camera"
-             onload="camOnline('camera')" onerror="camError('camera')">
-        <img id="thermal-feed" class="feed-overlay" src="{{ thermal_url }}" alt="Thermal"
-             onload="camOnline('thermal')" onerror="camError('thermal')">
-        <div class="cam-overlay" id="drone-view-overlay">
-          <span class="cam-msg" id="drone-view-msg">Loading drone camera…</span>
-          <button class="btn btn-sm" onclick="reconnectCam('camera')">Reconnect</button>
+      <div class="camera-viewport" id="cam1-view-viewport">
+        <img id="cam1-feed" class="feed-base" src="{{ camera_url }}" alt="Camera"
+             onload="camOnline('cam1')" onerror="camError('cam1')">
+        <div class="cam-overlay" id="cam1-overlay">
+          <span class="cam-msg">Loading camera…</span>
+          <button class="btn btn-sm" onclick="reconnectCam('cam1')">Reconnect</button>
         </div>
-        <div class="overlay-opacity-wrap">
-          <label>Thermal <input type="range" min="0" max="100" value="50" id="thermal-opacity"></label>
-        </div>
-        <div class="thermal-stats-strip" id="thermal-stats-strip">
-          min <strong id="t-min">—</strong> · max <strong id="t-max">—</strong> · avg <strong id="t-avg">—</strong> °C
-        </div>
-        <div class="hot-pixel-marker" id="hot-pixel-marker" hidden></div>
         <button class="cam-fs-exit" onclick="exitCamFullscreen()" title="Exit fullscreen (Esc)">✕</button>
       </div>
-      <div class="cam-footer">
-        <span class="footer-note">ESP32-CAM (HTTP MJPEG) · MLX90640 thermal (MQTT in commit 2)</span>
-      </div>
+      <div class="cam-footer"><span class="footer-note">ESP32-CAM · MJPEG</span></div>
     </div>
 
-    <!-- Altitude -->
+    <!-- Thermal (second "camera") — MLX90640 on node1 -->
+    <div class="panel feed-panel">
+      <div class="panel-hdr">
+        <span class="panel-title">THERMAL</span>
+        <span class="dot" id="dot-thermal-hdr"></span>
+        <button class="btn btn-sm cam-fs-btn" title="Fullscreen"
+                onclick="toggleCamFullscreen('thermal-view')">⛶</button>
+      </div>
+      <div class="camera-viewport" id="thermal-view-viewport">
+        <img id="thermal-feed" class="feed-base" src="{{ thermal_url }}" alt="Thermal"
+             onload="camOnline('thermal')" onerror="camError('thermal')">
+        <div class="cam-overlay" id="thermal-overlay">
+          <span class="cam-msg">Loading thermal…</span>
+          <button class="btn btn-sm" onclick="reconnectCam('thermal')">Reconnect</button>
+        </div>
+        <div class="thermal-stats-strip">
+          min <strong id="t-min">—</strong> · max <strong id="t-max">—</strong> · avg <strong id="t-avg">—</strong> °C
+        </div>
+        <button class="cam-fs-exit" onclick="exitCamFullscreen()" title="Exit fullscreen (Esc)">✕</button>
+      </div>
+      <div class="cam-footer"><span class="footer-note">MLX90640 · node1</span></div>
+    </div>
+
+    <!-- Altitude (now right next to the two cameras, same row) -->
     <div class="panel altitude-panel">
       <div class="panel-hdr">
         <span class="panel-title">ALTITUDE</span>
@@ -132,7 +142,7 @@
     </div>
     <div class="actions-grid">
 
-      <div class="action-card" data-action="clear-dust" data-enable-state="MINE_DETECTED,CLEARING_DUST">
+      <div class="action-card" data-action="clear-dust" data-enable-state="*">
         <div class="action-step">①</div>
         <div class="action-title">CLEAR DUST</div>
         <div class="action-sub">Blow dust off the mine with the fan</div>
@@ -143,12 +153,16 @@
           Fan: <span id="fan-state">OFF</span>
           <span id="fan-countdown" class="action-countdown"></span>
         </div>
-        <label class="action-manual">
-          <input type="checkbox" id="fan-manual"> manual toggle
-        </label>
+        <!-- Always-enabled manual fan control — bypasses mission state so
+             the relay/fan can be tested or run ad-hoc at any time. -->
+        <div class="action-manual-row" data-always-enabled="true">
+          <button class="btn btn-sm" id="btn-fan-on"  data-always-enabled="true">Fan ON</button>
+          <button class="btn btn-sm" id="btn-fan-off" data-always-enabled="true">Fan OFF</button>
+          <span class="action-manual-note">always available</span>
+        </div>
       </div>
 
-      <div class="action-card" data-action="neutralize" data-enable-state="CLEARING_DUST">
+      <div class="action-card" data-action="neutralize" data-enable-state="*">
         <div class="action-step">②</div>
         <div class="action-title">RELEASE NEUTRALIZER</div>
         <div class="action-sub">Open gate for {{ gate_open_secs }}s, then close</div>
@@ -156,6 +170,13 @@
         <div class="action-state">
           Gate: <span id="gate-state">CLOSED</span>
           <span id="gate-countdown" class="action-countdown"></span>
+        </div>
+        <!-- Always-enabled manual gate control — bypasses mission state so
+             the servo can be tested or operated ad-hoc. -->
+        <div class="action-manual-row" data-always-enabled="true">
+          <button class="btn btn-sm" id="btn-gate-open"  data-always-enabled="true">Gate OPEN</button>
+          <button class="btn btn-sm" id="btn-gate-close" data-always-enabled="true">Gate CLOSE</button>
+          <span class="action-manual-note">always available</span>
         </div>
       </div>
 
@@ -222,6 +243,37 @@
         <div class="eng-title">MQTT</div>
         <div class="eng-kv"><span>broker</span><span id="eng-mqtt-broker">(none — commit 2)</span></div>
         <div class="eng-mqtt-log" id="eng-mqtt-log">no messages yet</div>
+      </div>
+      <div class="eng-card">
+        <div class="eng-title">Alert sound</div>
+        <div class="eng-kv"><span>mute state</span><span id="eng-mute-state">—</span></div>
+        <button class="btn btn-sm" id="btn-test-alarm">▶ Test alert sound (3 s)</button>
+        <div class="footer-note" style="margin-top:6px">
+          The real alarm loops continuously while MINE_DETECTED is active and
+          stops automatically when state advances past it.
+        </div>
+      </div>
+      <div class="eng-card">
+        <div class="eng-title">Force mission state (debug)</div>
+        <div class="footer-note" style="margin-bottom:6px">
+          Isolate UI-render bugs from detection-pipeline bugs. Clicking a state
+          below should flip the top-bar badge + alert banner within ~0.5 s.
+        </div>
+        <div class="action-manual-row" style="background:transparent;border:none;padding:0">
+          <button class="btn btn-sm" onclick="postMission('force-state',{state:'MINE_DETECTED'})">⚠ MINE_DETECTED</button>
+          <button class="btn btn-sm" onclick="postMission('force-state',{state:'SEARCHING'})">▶ SEARCHING</button>
+          <button class="btn btn-sm" onclick="postMission('force-state',{state:'NEUTRALIZED'})">✓ NEUTRALIZED</button>
+        </div>
+      </div>
+      <div class="eng-card">
+        <div class="eng-title">Per-node message logs</div>
+        <div class="footer-note" style="margin-bottom:6px">
+          Every MQTT message received from each board is appended to a JSONL file
+          at <code>server/logs/&lt;board&gt;.log</code>. Click to download for
+          offline analysis.
+        </div>
+        <button class="btn btn-sm" id="btn-refresh-logs" onclick="refreshNodeLogs()">⟳ Refresh</button>
+        <div id="eng-node-logs" style="margin-top:6px"></div>
       </div>
     </div>
   </details>

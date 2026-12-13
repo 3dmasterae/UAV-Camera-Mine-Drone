@@ -22,6 +22,10 @@ import hardware
 import thermal
 import mqtt_bus
 import mission
+import mdns_advertise
+import broker
+import netscan
+import node_logger
 from flask_sock import Sock
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -94,9 +98,30 @@ def _stream_route(name: str, url: str):
         try:
             resp = _requests.get(url, stream=True, timeout=(5, None))
             log_event("camera", f"{name} proxy stream connected")
+            buf = b""
+            cache_enabled = (name == "cam1")
             for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    yield chunk
+                if not chunk:
+                    continue
+                yield chunk
+                # Scan the passing bytes for complete JPEGs and push the latest
+                # one to thermal.py's cache — lets the thermal view re-use this
+                # same upstream connection instead of opening a second one that
+                # the ESP32-CAM can't serve concurrently.
+                if cache_enabled:
+                    buf += chunk
+                    while True:
+                        s = buf.find(b"\xff\xd8")
+                        if s < 0:
+                            if len(buf) > 8192:
+                                buf = buf[-4096:]
+                            break
+                        e = buf.find(b"\xff\xd9", s + 2)
+                        if e < 0:
+                            buf = buf[s:]
+                            break
+                        thermal.push_cam_jpeg(buf[s:e + 2])
+                        buf = buf[e + 2:]
         except Exception as exc:
             log_event("camera", f"{name} proxy stream error: {exc}", "error")
             logger.warning("%s stream error: %s", name, exc)
@@ -117,8 +142,8 @@ def index():
     return render_template(
         "index.html",
         simulation_mode=config.SIMULATION_MODE,
-        camera_url="/stream/cam1",   # ESP32-CAM MJPEG (drone camera)
-        thermal_url="/stream/cam2",  # MLX90640 thermal
+        camera_url="/stream/cam1",      # the single ESP32-CAM
+        thermal_url="/stream/thermal",  # MLX90640 on node1 (the "second" camera)
         safe_alt_min_cm=config.SAFE_ALT_MIN_CM,
         safe_alt_max_cm=config.SAFE_ALT_MAX_CM,
         clear_dust_secs=config.CLEAR_DUST_SECS,
@@ -141,12 +166,24 @@ def settings():
 
 @app.route("/stream/cam1")
 def stream_cam1():
-    return _stream_route("cam1", config.CAMERA_1_URL)
+    """The single ESP32-CAM (MJPEG HTTP proxy).
+
+    Source URL resolution, in priority order:
+      1. The cam's live IP reported via MQTT cam/status — guaranteed to be on
+         the current LAN; survives router/subnet changes with zero config.
+      2. config.CAMERA_1_URL from .env — the manual override / fallback.
+    """
+    bus_ip = (mqtt_bus.snapshot().get("cam") or {}).get("ip")
+    if bus_ip:
+        url = f"http://{bus_ip}/stream"
+    else:
+        url = config.CAMERA_1_URL
+    return _stream_route("cam1", url)
 
 
-@app.route("/stream/cam2")
-def stream_cam2():
-    """Right camera is the MLX90640 thermal stream, not an HTTP MJPEG proxy."""
+@app.route("/stream/thermal")
+def stream_thermal():
+    """MLX90640 thermal camera on node1 (local JPEG stream, not an HTTP proxy)."""
     return Response(
         stream_with_context(thermal.mjpeg_frames()),
         content_type="multipart/x-mixed-replace; boundary=frame",
@@ -184,15 +221,20 @@ def api_events():
 @auth.login_required
 def api_config():
     return jsonify({
-        "simulation_mode":  config.SIMULATION_MODE,
-        "safe_alt_min_cm":  config.SAFE_ALT_MIN_CM,
-        "safe_alt_max_cm":  config.SAFE_ALT_MAX_CM,
-        "clear_dust_secs":  config.CLEAR_DUST_SECS,
-        "gate_open_secs":   config.GATE_OPEN_SECS,
-        "detect_streak":    config.DETECT_STREAK,
-        "poll_interval_ms": 2000,
-        "cam1_url":         config.CAMERA_1_URL,
-        "cam2_url":         "/stream/cam2",
+        "simulation_mode":    config.SIMULATION_MODE,
+        "safe_alt_min_cm":    config.SAFE_ALT_MIN_CM,
+        "safe_alt_max_cm":    config.SAFE_ALT_MAX_CM,
+        "clear_dust_secs":    config.CLEAR_DUST_SECS,
+        "gate_open_secs":     config.GATE_OPEN_SECS,
+        "detect_streak":      config.DETECT_STREAK,
+        "mine_detect_min_cm": config.MINE_DETECT_MIN_CM,
+        "mine_detect_max_cm": config.MINE_DETECT_MAX_CM,
+        "mine_clear_secs":    config.MINE_CLEAR_SECS,
+        "gate_angle_open":    config.GATE_ANGLE_OPEN,
+        "gate_angle_closed":  config.GATE_ANGLE_CLOSED,
+        "poll_interval_ms":   2000,
+        "cam1_url":           config.CAMERA_1_URL,
+        "cam2_url":           "/stream/cam2",
     })
 
 
@@ -325,6 +367,23 @@ def api_emergency_stop():
 # Mission REST + WebSocket
 # ---------------------------------------------------------------------------
 
+@app.route("/api/scan-network")
+@auth.login_required
+def api_scan_network():
+    """Full /24 scan — TCP probes a handful of well-known ports per host,
+    enriches with MAC + reverse-DNS + a likely-identity label. Typical runtime
+    on a /24 is 5–15 s depending on how many hosts are up."""
+    try:
+        result = netscan.scan()
+        log_event("system",
+                  f"Network scan found {result.get('open_hosts', 0)} host(s) "
+                  f"with open ports on {result.get('subnet', '?')}")
+        return jsonify(result)
+    except Exception as exc:
+        logger.error("network scan failed: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+
+
 @app.route("/api/mission/state")
 @auth.login_required
 def api_mission_state():
@@ -370,6 +429,30 @@ def api_mission_manual_fan():
 def api_mission_manual_gate():
     body = request.get_json(silent=True) or {}
     return jsonify(mission.manual_gate(int(body.get("angle", 90))))
+
+
+@app.route("/api/mission/force-state", methods=["POST"])
+@auth.login_required
+def api_mission_force_state():
+    """Debug — force a mission state transition without using sensors."""
+    body = request.get_json(silent=True) or {}
+    return jsonify(mission.force_state(body.get("state", "SEARCHING")))
+
+
+@app.route("/api/node-logs")
+@auth.login_required
+def api_node_logs_list():
+    """List per-node log files currently on disk."""
+    return jsonify({"files": node_logger.file_list(), "dir": node_logger.LOG_DIR})
+
+
+@app.route("/api/node-logs/<path:name>")
+@auth.login_required
+def api_node_logs_download(name):
+    """Download one per-node log file."""
+    from flask import send_from_directory
+    # send_from_directory rejects paths containing '..' or starting with /
+    return send_from_directory(node_logger.LOG_DIR, name, as_attachment=True)
 
 
 @app.route("/api/mission/log")
@@ -496,13 +579,19 @@ def ws_route(ws):
 # ---------------------------------------------------------------------------
 
 def _bootstrap_background():
-    """Start MQTT bus, mission engine, thermal worker, and WS ticker."""
+    """Start in-process MQTT broker, bus, mission engine, mDNS advertiser."""
+    # Broker FIRST so mqtt_bus.start() can connect to it on localhost.
+    if broker.start(wait_until_ready=5.0):
+        log_event("system", "In-process MQTT broker up on tcp://0.0.0.0:1883")
+    else:
+        log_event("system", "In-process MQTT broker failed to start — check logs", "error")
     mqtt_bus.start()
     mission.start()
     mission.register_listener(_fanout_to_ws)
     threading.Thread(target=_esp32_monitor, daemon=True, name="esp32-monitor").start()
     threading.Thread(target=_bus_tick,      daemon=True, name="ws-bus-tick").start()
     thermal.start()
+    mdns_advertise.start()   # advertises _mqtt._tcp.local. so ESP32s find the broker
 
 
 if __name__ == "__main__":

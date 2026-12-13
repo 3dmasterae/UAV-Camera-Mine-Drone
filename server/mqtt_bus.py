@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 import paho.mqtt.client as mqtt
 
 import config
+import node_logger
 
 logger = logging.getLogger(__name__)
 
@@ -73,12 +74,15 @@ _latest_state: dict[str, Any] = {
     "drone":  {"online": False, "altitude_cm": None, "fan": False, "gate_open": False,
                "gate_angle": None, "rssi": None, "heap": None, "ip": None, "uptime_s": None,
                "thermal": {"min": None, "max": None, "avg": None, "max_x": None, "max_y": None},
-               "last_frame_ts": None},
-    "cam":    {"online": False, "rssi": None, "heap": None, "ip": None, "uptime_s": None},
+               "last_frame_ts": None, "last_seen": None},
+    "cam":    {"online": False, "rssi": None, "heap": None, "ip": None, "uptime_s": None,
+               "last_seen": None},
     "mine":   {"online": False, "cm": None, "overhead": False,
-               "rssi": None, "heap": None, "ip": None, "uptime_s": None},
+               "rssi": None, "heap": None, "ip": None, "uptime_s": None, "last_seen": None},
     "mqtt":   {"connected": False, "last_messages": []},  # ring of (ts, topic, payload)
 }
+
+PRESENCE_TIMEOUT_S = 15.0   # mark board offline if no message in this window
 
 # Callbacks the mission engine registers to react to raw topic updates
 _topic_callbacks: dict[str, list[Callable[[str, bytes], None]]] = {}
@@ -123,14 +127,72 @@ def _push_mqtt_log(topic: str, payload: bytes) -> None:
             del log[: len(log) - 50]
 
 
+_TOPIC_TO_BOARD = (
+    ("drone/", "drone"),
+    ("cam/",   "cam"),
+    ("mine/",  "mine"),
+)
+
+
+def _mark_seen(topic: str) -> None:
+    """Any inbound message from a board marks it online + updates last_seen.
+    The specific-topic handlers below still fill in ip/rssi/etc from JSON."""
+    for prefix, board in _TOPIC_TO_BOARD:
+        if topic.startswith(prefix):
+            with _state_lock:
+                _latest_state[board]["online"] = True
+                _latest_state[board]["last_seen"] = time.time()
+            return
+
+
+# Callbacks fired when a board transitions online -> offline.
+# Keyed by board name ("drone"/"cam"/"mine"), value is a list of zero-arg callables.
+_offline_callbacks: dict[str, list] = {"drone": [], "cam": [], "mine": []}
+
+
+def on_board_offline(board: str, cb) -> None:
+    """Register a callback fired when `board` transitions online -> offline."""
+    _offline_callbacks.setdefault(board, []).append(cb)
+
+
+def _presence_sweep() -> None:
+    """Mark a board offline if we haven't heard from it in PRESENCE_TIMEOUT_S."""
+    while True:
+        time.sleep(2.0)
+        now = time.time()
+        went_offline = []
+        with _state_lock:
+            for board in ("drone", "cam", "mine"):
+                last = _latest_state[board].get("last_seen")
+                if last is None:
+                    continue
+                if now - last > PRESENCE_TIMEOUT_S and _latest_state[board]["online"]:
+                    _latest_state[board]["online"] = False
+                    logger.info("presence: %s marked offline (no msg in %.0fs)",
+                                board, now - last)
+                    went_offline.append(board)
+        # Fire callbacks OUTSIDE the lock so handlers can take their own locks.
+        for board in went_offline:
+            for cb in _offline_callbacks.get(board, []):
+                try:
+                    cb()
+                except Exception:
+                    logger.exception("offline callback for %s failed", board)
+
+
 def _handle_message(topic: str, payload: bytes) -> None:
     _push_mqtt_log(topic, payload)
-
     canonical = _normalize_topic(topic)
+    _mark_seen(canonical)
+    node_logger.log_message(canonical, payload)   # persist for later analysis
 
     if canonical == T_DRONE_STATUS:
-        with _state_lock:
-            _latest_state["drone"]["online"] = (payload.decode(errors="replace").strip() == "online")
+        # _mark_seen() above already set online=True. DO NOT flip it back to
+        # False based on a retained LWT "offline" delivered on a fresh subscribe
+        # — the fact that we received ANY message from drone means it's actually
+        # online right now. Presence is managed by _presence_sweep() instead,
+        # which uses last_seen timestamps (the authoritative mechanism).
+        pass
 
     elif canonical == T_DRONE_TELEMETRY:
         d = _decode_json(payload)
@@ -188,17 +250,33 @@ def _handle_message(topic: str, payload: bytes) -> None:
                 _latest_state["cam"]["online"] = (txt == "online")
 
     elif canonical == T_MINE_STATUS:
-        with _state_lock:
-            _latest_state["mine"]["online"] = (payload.decode(errors="replace").strip() == "online")
+        # node2 publishes JSON telemetry to this topic every 1s; LWT and the
+        # initial-connect message are plain "online"/"offline" strings. Accept
+        # both.
+        d = _decode_json(payload)
+        if d is not None:
+            with _state_lock:
+                _latest_state["mine"].update({
+                    "online": True,
+                    **{k: d.get(k) for k in ("rssi", "heap", "ip", "uptime_s") if k in d},
+                })
+        else:
+            txt = payload.decode(errors="replace").strip()
+            with _state_lock:
+                _latest_state["mine"]["online"] = (txt == "online")
 
     elif canonical == T_MINE_PROXIMITY:
+        # node2 publishes {cm, overhead} — we only trust `cm` and apply the
+        # server-side detection window from config.MINE_DETECT_MIN/MAX_CM so
+        # the operator can retune the range from .env without reflashing.
         d = _decode_json(payload)
-        if d:
+        if d and "cm" in d:
+            cm = float(d["cm"])
+            # Same (MIN, MAX] rule as mission.py — excludes bogus 0 readings.
+            overhead = (cm > config.MINE_DETECT_MIN_CM and cm <= config.MINE_DETECT_MAX_CM)
             with _state_lock:
-                if "cm" in d:
-                    _latest_state["mine"]["cm"] = float(d["cm"])
-                if "overhead" in d:
-                    _latest_state["mine"]["overhead"] = bool(d["overhead"])
+                _latest_state["mine"]["cm"] = cm
+                _latest_state["mine"]["overhead"] = overhead
 
     # Fire any specific callbacks (mission engine, ws fanout)
     for pattern, cbs in _topic_callbacks.items():
@@ -259,6 +337,9 @@ def start() -> None:
 
     client.loop_start()
     _client = client
+
+    # Background presence check — if a board stops talking, flip it to offline.
+    threading.Thread(target=_presence_sweep, daemon=True, name="mqtt-presence").start()
 
 
 def publish(topic: str, payload: Any, retain: bool = False, qos: int = 0) -> None:
