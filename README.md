@@ -2,11 +2,26 @@
 
 A three-board prototype of a demining drone with an operator dashboard.
 
+## Install on a new machine — one command
+
+```powershell
+git clone git@github.com:3dmasterae/UAV-Camera-Mine-Drone.git
+cd UAV-Camera-Mine-Drone
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+`setup.ps1` checks prerequisites (Python 3.11/3.12, Node, pm2), creates `.venv311`, installs `server/requirements.txt`, drops `server/.env` + `firmware/include/secrets.h` from templates, and starts the server under pm2 on http://127.0.0.1:5001.
+
+**After it runs:** edit `server/.env` (set `HTTP_AUTH_PASSWORD`) and `firmware/include/secrets.h` (WiFi SSID + password), then upload the three firmware sketches from Arduino IDE.
+
+Full walkthrough with prerequisite installers, Arduino library list, wiring, and troubleshooting: **[SETUP.md](SETUP.md)**.
+
+---
+
 - **node1 (ESP32)** — the drone controller: MLX90640 thermal camera, HC-SR04 downward distance (altitude), SG90 servo (neutralizer gate), 5 V relay (dust-clearing fan).
 - **cam (ESP32-CAM)** — the drone's visible camera (MJPEG over HTTP).
 - **node2 (ESP32)** — a mock mine with an HC-SR04 that reports when the drone is overhead.
-- **server (Flask)** — operator dashboard, mission state machine, MQTT bus, snapshot/log, WebSocket push to the UI.
-- **infra** — Mosquitto broker in `docker-compose`.
+- **server (Flask)** — operator dashboard, mission state machine, in-process amqtt broker (no Docker), snapshot/log, WebSocket push to the UI.
 
 ## Framing discipline
 
@@ -59,21 +74,22 @@ Before flashing the Phase 2 firmware, verify each sensor/actuator with the stand
 3. For each board select Tools → Board (`ESP32 Dev Module` for node1/node2, `AI Thinker ESP32-CAM` + partition `Huge APP` for cam), Tools → Port, Upload.
 4. After the first flash, subsequent updates go over the air (`ArduinoOTA`) — select `node1-drone.local` / `node2-mine.local` / `cam-drone.local` in the IDE's Network Ports.
 
-## Phase 3 — run the broker and the server
+## Phase 3 — run the server
 
+The MQTT broker now runs **in-process** inside the Flask server (amqtt, pure Python — no Docker, no Mosquitto). Nothing else to start.
+
+```powershell
+# Preferred — under pm2 (auto-restarts, survives reboot)
+pm2 start ecosystem.config.js
+pm2 save
+
+# Or run it directly for debugging
+.\.venv311\Scripts\python.exe server\app.py
 ```
-# 1. Start Mosquitto
-docker compose -f infra/docker-compose.yml up -d
 
-# 2. (Optional) run the scenario simulator so the UI has live data with no hardware
-.venv311/Scripts/python.exe tools/mqtt_simulator/scenario.py
+Open http://127.0.0.1:5001 — log in with the credentials you set in `server/.env`.
 
-# 3. Start the server
-.venv311/Scripts/python.exe server/app.py
-# → http://127.0.0.1:5001  (login admin/admin by default)
-```
-
-The server runs fine without Mosquitto — set `MQTT_ENABLED=false` in `server/.env` and the dashboard falls back to its built-in mock data.
+To run with no hardware at all, set `SIMULATION_MODE=true` in `server/.env`.
 
 ## MQTT topic reference
 
@@ -124,4 +140,4 @@ Canonical (new) topics; the server also accepts the legacy `lab/*` aliases from 
 
 ## Credentials
 
-Default HTTP basic auth is `admin` / `admin` — change `HTTP_AUTH_USERNAME` / `HTTP_AUTH_PASSWORD` in `server/.env` before exposing beyond localhost.
+HTTP basic auth is set in `server/.env` via `HTTP_AUTH_USERNAME` / `HTTP_AUTH_PASSWORD`. The `.env.example` ships with `admin` / `changeme` — **change the password before exposing beyond localhost.** `server/.env` is git-ignored and never leaves your machine.
