@@ -1,4 +1,4 @@
-# UAV Camera Mine Drone — one-shot installer
+# UAV Camera Mine Drone - one-shot installer
 # Run from the repo root:
 #     powershell -ExecutionPolicy Bypass -File .\setup.ps1
 #
@@ -65,16 +65,16 @@ function Ensure-Cmd {
 Write-Step "1/7 Checking prerequisites (auto-installing anything missing via winget)"
 
 Ensure-Cmd 'git'    'Git.Git'                 'https://git-scm.com/downloads'
-Ensure-Cmd 'python' 'Python.Python.3.12'      'https://www.python.org/downloads/'
+Ensure-Cmd 'python' 'Python.Python.3.11'      'https://www.python.org/downloads/'
 Ensure-Cmd 'node'   'OpenJS.NodeJS.LTS'       'https://nodejs.org/'
 if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-    Write-Err "npm not found even though Node is installed — close this window, open a new PowerShell, and re-run setup.ps1."
+    Write-Err "npm not found even though Node is installed - close this window, open a new PowerShell, and re-run setup.ps1."
     exit 1
 }
 
 $pyver = (python --version 2>&1).ToString()
 if ($pyver -notmatch '3\.(11|12)\.') {
-    Write-Warn "Python is $pyver — this project is tested on 3.11 / 3.12. Continuing anyway."
+    Write-Warn "Python is $pyver - this project is tested on 3.11 / 3.12. Continuing anyway."
 } else {
     Write-Ok $pyver
 }
@@ -108,12 +108,9 @@ $envPath = 'server\.env'
 $envExample = 'server\.env.example'
 if (-not (Test-Path $envPath)) {
     Copy-Item $envExample $envPath
-    Write-Ok "server/.env created from .env.example — EDIT IT before starting the server"
-    Write-Host "    Set at minimum: HTTP_AUTH_PASSWORD, SIMULATION_MODE=false (if using hardware)"
-    $editEnv = $true
+    Write-Ok "server/.env created with default settings"
 } else {
-    Write-Ok "server/.env already exists — kept as-is"
-    $editEnv = $false
+    Write-Ok "server/.env already exists - kept as-is"
 }
 
 # --------------------------------------------------------------------------
@@ -122,11 +119,9 @@ $secretsPath = 'firmware\include\secrets.h'
 $secretsExample = 'firmware\include\secrets.example.h'
 if (-not (Test-Path $secretsPath)) {
     Copy-Item $secretsExample $secretsPath
-    Write-Ok "firmware/include/secrets.h created — EDIT with your WiFi SSID + password"
-    $editSecrets = $true
+    Write-Ok "firmware/include/secrets.h created (put your WiFi in it before flashing the boards)"
 } else {
-    Write-Ok "firmware/include/secrets.h already exists — kept as-is"
-    $editSecrets = $false
+    Write-Ok "firmware/include/secrets.h already exists - kept as-is"
 }
 
 # --------------------------------------------------------------------------
@@ -144,40 +139,26 @@ if (Get-Command pm2 -ErrorAction SilentlyContinue) {
 
 # --------------------------------------------------------------------------
 Write-Step "7/7 Starting the server under pm2"
-if ($editEnv) {
-    Write-Warn "Skipping auto-start because server/.env still has example values."
-    Write-Host "    Edit server/.env, then run: pm2 start ecosystem.config.js"
+$existing = pm2 list 2>$null | Select-String 'uav-camera-mine-drone'
+if ($existing) {
+    pm2 restart uav-camera-mine-drone | Out-Host
+    Write-Ok "Restarted existing pm2 process"
 } else {
-    $existing = pm2 list 2>$null | Select-String 'uav-camera-mine-drone'
-    if ($existing) {
-        pm2 restart uav-camera-mine-drone | Out-Host
-        Write-Ok "Restarted existing pm2 process"
-    } else {
-        pm2 start ecosystem.config.js | Out-Host
-        Write-Ok "Started new pm2 process"
-    }
-    Write-Host ""
-    Write-Host "    Dashboard: http://127.0.0.1:5001"
-    Write-Host "    Logs:      pm2 logs uav-camera-mine-drone"
+    pm2 start ecosystem.config.js | Out-Host
+    pm2 save | Out-Null
+    Write-Ok "Started new pm2 process"
 }
 
 # --------------------------------------------------------------------------
 Write-Host ""
 Write-Host "==================================================================" -ForegroundColor Cyan
-Write-Host " Setup complete." -ForegroundColor Cyan
+Write-Host " Setup complete - server is running." -ForegroundColor Cyan
 Write-Host "==================================================================" -ForegroundColor Cyan
-
-if ($editEnv -or $editSecrets) {
-    Write-Host ""
-    Write-Host "NEXT STEPS:" -ForegroundColor Yellow
-    if ($editEnv) {
-        Write-Host "  1. Edit server\.env (set HTTP_AUTH_PASSWORD at minimum)"
-        Write-Host "     Then:    pm2 start ecosystem.config.js"
-    }
-    if ($editSecrets) {
-        Write-Host "  2. Edit firmware\include\secrets.h (WiFi SSID + password)"
-        Write-Host "     Then open each firmware\(node1|node2|cam)\*.ino in Arduino IDE and upload."
-    }
-    Write-Host ""
-    Write-Host "  Full guide:  SETUP.md"
-}
+Write-Host ""
+Write-Host "  Dashboard:  http://127.0.0.1:5001"
+Write-Host "  Login:      admin / changeme   (change in server\.env, then pm2 restart uav-camera-mine-drone)"
+Write-Host "  Logs:       pm2 logs uav-camera-mine-drone"
+Write-Host ""
+Write-Host "  To flash the ESP32 boards: put your WiFi name + password in"
+Write-Host "  firmware\include\secrets.h, then upload node1, node2 and cam from Arduino IDE."
+Write-Host "  Full guide: SETUP.md"

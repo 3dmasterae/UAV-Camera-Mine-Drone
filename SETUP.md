@@ -6,7 +6,7 @@ Full installation from a fresh machine. Takes ~30 minutes if you have the hardwa
 
 ## 1. Prerequisites
 
-`setup.ps1` **auto-installs** Git, Python 3.12, and Node.js LTS via `winget` (built into Windows 10/11). You only need to install Arduino IDE yourself.
+`setup.ps1` **auto-installs** Git, Python 3.11, and Node.js LTS via `winget` (built into Windows 10/11). You only need to install Arduino IDE yourself.
 
 | Tool | Version | Auto-installed? | Why |
 |---|---|---|---|

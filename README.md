@@ -10,9 +10,9 @@ cd UAV-Camera-Mine-Drone
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-`setup.ps1` **auto-installs** Git, Python 3.12, Node.js LTS via `winget` if they're missing, then creates `.venv311`, installs `server/requirements.txt`, drops `server/.env` + `firmware/include/secrets.h` from templates, installs `pm2`, and starts the server under pm2 on http://127.0.0.1:5001. The only thing you still install by hand is **Arduino IDE 2.x** (to flash the ESP32 boards).
+`setup.ps1` **auto-installs** Git, Python 3.11, Node.js LTS via `winget` if they're missing, then creates `.venv311`, installs `server/requirements.txt`, drops `server/.env` + `firmware/include/secrets.h` from templates, installs `pm2`, and starts the server under pm2 on http://127.0.0.1:5001. The only thing you still install by hand is **Arduino IDE 2.x** (to flash the ESP32 boards).
 
-**After it runs:** edit `server/.env` (set `HTTP_AUTH_PASSWORD`) and `firmware/include/secrets.h` (WiFi SSID + password), then upload the three firmware sketches from Arduino IDE.
+**After it runs** the server is already up at http://127.0.0.1:5001 (login `admin` / `changeme`; change it in `server/.env` any time). To flash the boards, put your WiFi name and password in `firmware/include/secrets.h`, then upload the three sketches from Arduino IDE.
 
 Full walkthrough with prerequisite installers, Arduino library list, wiring, and troubleshooting: **[SETUP.md](SETUP.md)**.
 
